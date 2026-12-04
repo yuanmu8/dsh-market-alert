@@ -1,6 +1,6 @@
 {
   "name": "dsh-market-alert",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Stocks/futures options alert panel: watchlist, price/MACD/KDJ alert rules with cross-trigger semantics, host-side evaluation and SSE push.",
   "license": "MIT",
   "private": true,
@@ -18,6 +18,7 @@
     "lib/datasource.js",
     "lib/store.js",
     "lib/engine.js",
+    "lib/webhook.js",
     "test/shared.test.mjs",
     "test/datasource.test.mjs",
     "cordis.patch.yml",

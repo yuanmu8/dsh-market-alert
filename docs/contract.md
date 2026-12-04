@@ -119,8 +119,38 @@ interface AlertEvent {
 
 - `POST /api/market-alert`：`{ method, payload }` JSON-RPC 风格。
   method ∈ `state | search | watch.add | watch.remove | rule.add | rule.update |
-  rule.delete | rule.ack | event.clear`。
+  rule.delete | rule.ack | event.clear | webhook.get | webhook.set | market.index`。
 - `GET /api/market-alert/stream`：SSE。事件 `data: {"t":"alert",...}`（告警）、
   `{"t":"quotes", quotes:[...]}`（自选快照广播）、`{"t":"hello",...}`。页面隐藏时面板保持
   该连接，告警不依赖行情标签页可见。
 - 全局规则上限 500（N-02），超出返回明确错误而非静默失败。
+
+### 6.1 Webhook 推送
+
+全局设置持久化在 `state.json` 的 `settings` 段（旧状态文件缺字段时加载自动补默认值）：
+
+```ts
+interface Settings {
+  webhookUrl: string       // 推送地址；空串 = 不推送；仅允许 http(s):// 开头
+  webhookEnabled: boolean  // 推送开关；需与 webhookUrl 同时满足才发送
+}
+```
+
+- 引擎每产生一条新告警事件（host 侧包装 `store.pushEvent`），若
+  `webhookEnabled && webhookUrl` 非空则异步 POST 该 URL，body：
+  `{ symbol, name, title, text, at, ruleId }`（`title` = 事件摘要 `summary`，
+  `text` = 触发明细 `detail`）。
+- 推送为尽力而为：5s 超时（AbortController），HTTP 非 2xx / 网络失败仅 `logger.warn`，
+  绝不抛出、不阻塞评估循环与 SSE。
+
+路由：
+
+- `webhook.get`：payload 空 → `{ settings: { webhookUrl, webhookEnabled } }`。
+- `webhook.set`：payload `{ url?, enabled? }`，两字段均可单独给；`url` 允许空串（清除）
+  或 `http(s)://` 开头，否则 400。
+
+### 6.2 大盘指数路由
+
+- `market.index`：payload 空 → `{ indices: [{ symbol, name, price, changePercent }] }`，
+  固定返回 `sh000001`（上证指数）、`sz399001`（深证成指）、`sz399006`（创业板指）。
+  走数据层批量 `quotes()`（腾讯源原生支持 sh/sz 前缀代码，一次网络请求，逐源 TTL 缓存复用）。

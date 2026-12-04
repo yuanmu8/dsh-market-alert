@@ -4,7 +4,8 @@
  * 职责：
  * 1. 装配 StateStore（~/.dsh/market-alert/state.json）与 AlertEngine 评估循环；
  * 2. POST /api/market-alert：面板 JSON-RPC
- *      state / search / watch.* / rule.* / group.* / event.* / bars / quotes；
+ *      state / search / watch.* / rule.* / group.* / event.* / bars / quotes
+ *      / webhook.get / webhook.set / market.index；
  * 3. GET  /api/market-alert/stream：SSE 告警流 + 自选快照广播（页面隐藏保持连接）。
  *
  * 告警评估全部在 Host 侧：浏览器关闭后规则照常触发，重开面板经 SSE 收到新告警。
@@ -17,6 +18,7 @@ import { AlertEngine } from './lib/engine.js'
 import { normalizeSymbol } from './lib/datasource.js'
 import { RULE_KINDS, ruleSummary } from './lib/shared.js'
 import { StateStore, DATA_DIR, MAX_RULES } from './lib/store.js'
+import { Notifier } from './lib/webhook.js'
 
 export const name = 'market-alert'
 
@@ -189,6 +191,26 @@ export function apply(ctx, config) {
   engine.start()
   ctx.effect(() => () => engine.stop())
 
+  // Webhook 推送（task-5）：在 host 侧包装 store.pushEvent（引擎所有新事件唯一入口）。
+  // 推送严格 fire-and-forget：配置未启用/URL 为空跳过，失败只 warn，绝不阻塞评估循环与 SSE。
+  const notifier = new Notifier({ logger })
+  const originalPushEvent = store.pushEvent.bind(store)
+  store.pushEvent = (event) => {
+    const result = originalPushEvent(event)
+    const { webhookUrl = '', webhookEnabled = false } = store.snapshot.settings ?? {}
+    if (webhookEnabled && webhookUrl) {
+      notifier.send(webhookUrl, {
+        symbol: event.symbol,
+        name: event.name,
+        title: event.summary,
+        text: event.detail,
+        at: event.at,
+        ruleId: event.ruleId,
+      }).catch(() => { /* Notifier 内部已 warn，这里兜底不抛 */ })
+    }
+    return result
+  }
+
   // 自选快照广播节拍：有自选时定期向所有面板推 quotes（W-04）
   const quoteTimer = setInterval(() => {
     const symbols = store.snapshot.watchlist.map((w) => w.symbol)
@@ -238,6 +260,7 @@ export function apply(ctx, config) {
               watchlist: snapshot.watchlist,
               rules: rulesView(),
               events: snapshot.events,
+              settings: snapshot.settings ?? { webhookUrl: '', webhookEnabled: false },
               groups: groupList(store),
               engine: {
                 running: engine.timer !== null,
@@ -442,7 +465,46 @@ export function apply(ctx, config) {
             return send({ ok: true, events: [] })
           }
 
+          // ---- 全局设置（webhook 推送，task-5） ---------------------------------
+
+          if (method === 'webhook.get') {
+            const { webhookUrl = '', webhookEnabled = false } = store.snapshot.settings ?? {}
+            return send({ ok: true, settings: { webhookUrl, webhookEnabled } })
+          }
+
+          // payload { url?, enabled? }：url 允许空串（清除）或 http(s):// 开头；enabled 可单独切换
+          if (method === 'webhook.set') {
+            const patch = {}
+            if (p.url !== undefined && p.url !== null) {
+              const url = String(p.url).trim()
+              if (url && !/^https?:\/\//i.test(url)) {
+                throw new RpcError('webhook 地址必须是 http(s):// 开头的 URL，或留空清除')
+              }
+              patch.webhookUrl = url
+            }
+            if (p.enabled !== undefined && p.enabled !== null) patch.webhookEnabled = Boolean(p.enabled)
+            const settings = store.setSettings(patch)
+            return send({
+              ok: true,
+              settings: { webhookUrl: settings.webhookUrl, webhookEnabled: settings.webhookEnabled },
+            })
+          }
+
           // ---- 行情 -----------------------------------------------------------
+
+          // 三大指数快照（腾讯源原生支持 sh/sz 前缀代码，批量一次请求）：
+          // payload {} → { indices: [{ symbol, name, price, changePercent }] }
+          if (method === 'market.index') {
+            const INDEX_SYMBOLS = ['sh000001', 'sz399001', 'sz399006']
+            const quotes = await engine.provider.quotes(INDEX_SYMBOLS)
+            const indices = quotes.map((q) => ({
+              symbol: q.symbol,
+              name: q.name,
+              price: q.price,
+              changePercent: q.changePercent,
+            }))
+            return send({ ok: true, indices })
+          }
 
           if (method === 'bars') {
             const symbol = String(p.symbol ?? '').trim()

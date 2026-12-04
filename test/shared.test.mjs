@@ -176,12 +176,49 @@ const NEW_KIND_CASES = [
   { kind: 'price_cross_ma_down', fields: { threshold: 10 } },
 ]
 
-test('RULE_KINDS 保留原 8 种并新增 10 种，共 18 种且无重复', () => {
+test('RULE_KINDS 保留原 8 种并新增 12 种，共 20 种且无重复', () => {
   const legacy = ['price_above', 'price_below', 'pct_above', 'pct_below', 'macd_golden', 'macd_dead', 'kdj_j_above', 'kdj_j_below']
   for (const k of legacy) assert.ok(RULE_KINDS.includes(k), k)
-  assert.equal(RULE_KINDS.length, 18)
-  assert.equal(new Set(RULE_KINDS).size, 18)
+  assert.equal(RULE_KINDS.length, 20)
+  assert.equal(new Set(RULE_KINDS).size, 20)
   for (const k of NEW_KIND_CASES.map((c) => c.kind)) assert.ok(RULE_KINDS.includes(k), k)
+})
+
+test('换手率规则：prev→now 跨越才触发，无数据返回 data unavailable', () => {
+  const rule = { kind: 'turnover_above', symbol: '600519.SH', threshold: 5 }
+  // 首次评估（基线 null）只建基线，不触发
+  const s = freshState()
+  assert.equal(evaluateRule(rule, s, { turnoverRate: 8 }).hit, false)
+  // 已在阈值上方（8 → 8.5）不构成上穿
+  assert.equal(evaluateRule(rule, { ...freshState(), lastTurnover: 8 }, { turnoverRate: 8.5 }).hit, false)
+  // 从阈值下方上穿 → 触发
+  const hit = evaluateRule(rule, { ...freshState(), lastTurnover: 4.9 }, { turnoverRate: 5.1 })
+  assert.equal(hit.hit, true)
+  assert.equal(hit.value, 5.1)
+  assert.match(hit.detail, /换手率 5\.10% 上穿 5%/)
+  // 行情缺字段（非 A 股）→ data unavailable
+  assert.equal(evaluateRule(rule, { ...freshState(), lastTurnover: 4 }, { price: 10 }).detail, 'data unavailable')
+  assert.equal(evaluateRule(rule, { ...freshState(), lastTurnover: 4 }, {}).detail, 'data unavailable')
+  // 摘要
+  assert.match(ruleSummary({ kind: 'turnover_above', name: '贵州茅台', symbol: '600519.SH', threshold: 5 }), /换手率上穿 5%/)
+})
+
+test('量比规则：prev→now 跨越才触发，无数据返回 data unavailable', () => {
+  const rule = { kind: 'volume_ratio_above', symbol: '600519.SH', threshold: 2 }
+  assert.equal(evaluateRule(rule, freshState(), { volumeRatio: 3 }).hit, false)
+  assert.equal(evaluateRule(rule, { ...freshState(), lastVolumeRatio: 3 }, { volumeRatio: 3.2 }).hit, false)
+  const hit = evaluateRule(rule, { ...freshState(), lastVolumeRatio: 1.8 }, { volumeRatio: 2.05 })
+  assert.equal(hit.hit, true)
+  assert.equal(hit.value, 2.05)
+  assert.match(hit.detail, /量比 2\.05 上穿 2/)
+  assert.equal(evaluateRule(rule, { ...freshState(), lastVolumeRatio: 1 }, { price: 10 }).detail, 'data unavailable')
+  assert.match(ruleSummary({ kind: 'volume_ratio_above', name: '贵州茅台', symbol: '600519.SH', threshold: 2 }), /量比上穿 2/)
+  // 条件组里也能用作附加条件（非指标类，不参与周期检查）
+  const grouped = { kind: 'macd_golden', symbol: 'X', period: '15m', extra: [{ kind: 'volume_ratio_above', threshold: 2 }] }
+  const seq = bars(Array.from({ length: 60 }, (_, i) => 100 + Math.sin(i / 3) * 5))
+  const res = evaluateRule(grouped, { ...freshState(), lastVolumeRatio: 1.8 }, { bars: seq, volumeRatio: 2.05 })
+  assert.equal(res.hit, false, '主条件未成立则整组不触发')
+  assert.match(res.detail, /量比 2\.05 上穿 2/)
 })
 
 for (const { kind, fields } of NEW_KIND_CASES) {

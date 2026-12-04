@@ -4,3 +4,6 @@
       config:
         pollIntervalMs: 5000
         quoteRefreshMs: 4000
+        # Webhook 推送默认值实际持久化在 state.json 的 settings 段（面板 webhook.set 可改）：
+        # settings.webhookUrl      推送地址，留空不推送；仅支持 http(s)://
+        # settings.webhookEnabled  推送开关，需与 webhookUrl 同时满足才发送

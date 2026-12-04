@@ -81,3 +81,37 @@ test('单条目响应允许回退（美股后缀等 id 不完全匹配场景）'
 test('空响应返回 null', () => {
   assert.equal(parseTencent('', normalizeSymbol('600519')), null)
 })
+
+test('A 股行情解析换手率(f38) / 量比(f49)，其他市场为 null', () => {
+  // 腾讯 A 股字段：38=换手率、49=量比（其余字段与真实响应对齐到同一下标）
+  const parts = Array.from({ length: 50 }, () => '')
+  parts[1] = '贵州茅台'
+  parts[3] = '1700.00'
+  parts[4] = '1680.00'
+  parts[36] = '32154'
+  parts[38] = '0.86'
+  parts[49] = '1.23'
+  const aBody = `v_sh600519="${parts.join('~')}";`
+  const a = parseTencent(aBody, normalizeSymbol('600519'))
+  assert.ok(a)
+  assert.equal(a.price, 1700)
+  assert.equal(a.turnoverRate, 0.86)
+  assert.equal(a.volumeRatio, 1.23)
+  // 港股 / 美股：字段不存在或无意义，一律 null
+  const hk = parseTencent('v_hk00700="100~腾讯控股~700~350~340~...";', normalizeSymbol('00700'))
+  assert.ok(hk)
+  assert.equal(hk.turnoverRate, null)
+  assert.equal(hk.volumeRatio, null)
+  const us = parseTencent(`v_usAAPL.OQ=${body};`, { kind: 'US', symbol: 'AAPL', tx: 'usAAPL' })
+  assert.ok(us)
+  assert.equal(us.turnoverRate, null)
+  assert.equal(us.volumeRatio, null)
+  // 换手率/量比字段非数字（停牌等）时归一为 null，不抛错
+  const bad = Array.from(parts)
+  bad[38] = '-'
+  bad[49] = ''
+  const q = parseTencent(`v_sh600519="${bad.join('~')}";`, normalizeSymbol('600519'))
+  assert.ok(q)
+  assert.equal(q.turnoverRate, null)
+  assert.equal(q.volumeRatio, null)
+})

@@ -29,7 +29,7 @@ window.__ModuleLoader__.load({
 
     // 条件下拉的分组（optgroup）：[组名, [[kind, 中文label], ...]]
     const KIND_GROUPS = [
-      ['价格类', [['price_above', '价格 ≥'], ['price_below', '价格 ≤'], ['pct_above', '涨幅 ≥'], ['pct_below', '跌幅 ≤']]],
+      ['价格类', [['price_above', '价格 ≥'], ['price_below', '价格 ≤'], ['pct_above', '涨幅 ≥'], ['pct_below', '跌幅 ≤'], ['turnover_above', '换手率上穿 (%)'], ['volume_ratio_above', '量比上穿']]],
       ['MACD', [['macd_golden', 'MACD 金叉'], ['macd_dead', 'MACD 死叉']]],
       ['KDJ', [['kdj_j_above', 'KDJ J ≥'], ['kdj_j_below', 'KDJ J ≤']]],
       ['RSI', [['rsi_above', 'RSI 上穿'], ['rsi_below', 'RSI 下穿']]],
@@ -37,11 +37,12 @@ window.__ModuleLoader__.load({
       ['均线', [['ma_cross_up', 'MA 金叉'], ['ma_cross_down', 'MA 死叉'], ['price_cross_ma_up', '价格上穿 MA'], ['price_cross_ma_down', '价格下穿 MA']]],
     ]
     const KIND_LABEL = Object.fromEntries(KIND_GROUPS.flatMap(([, items]) => items))
-    // 不需要周期的只有纯报价类条件；其余（MACD/KDJ/RSI/BOLL/均线）都要 K 线周期
-    const NO_PERIOD_KINDS = new Set(['price_above', 'price_below', 'pct_above', 'pct_below'])
+    // 不需要周期的：纯报价类条件 + 换手率 / 量比（A 股快照数据，非 K 线指标）；其余都要 K 线周期
+    const NO_PERIOD_KINDS = new Set(['price_above', 'price_below', 'pct_above', 'pct_below', 'turnover_above', 'volume_ratio_above'])
     // 价格上穿/下穿 MA 的阈值就是 MA 的 N
     const MA_THRESHOLD_KINDS = new Set(['price_cross_ma_up', 'price_cross_ma_down'])
-    const needsThreshold = (kind) => MA_THRESHOLD_KINDS.has(kind) || /^(price_|pct_|kdj_|rsi_)/.test(kind)
+    const ASX_ONLY_KINDS = new Set(['turnover_above', 'volume_ratio_above']) // 仅 A 股快照有这两项数据
+    const needsThreshold = (kind) => MA_THRESHOLD_KINDS.has(kind) || /^(price_|pct_|kdj_|rsi_|turnover_|volume_ratio_)/.test(kind)
     const needsPeriod = (kind) => !NO_PERIOD_KINDS.has(kind)
     const DEFAULT_GROUP = '默认'
     // 周期统一定义见下方 PERIOD_BTNS（1分–月），规则页与 K 线页共用
@@ -132,6 +133,87 @@ window.__ModuleLoader__.load({
       ? { borderColor: T.brand, color: T.brand, fontWeight: 500 }
       : { borderColor: 'transparent', color: T.muted })
 
+    // 顶部大盘条：每 10 秒轮询 market.index，展示三大指数；路由未就绪 / 报错时优雅降级为 '—'
+    const INDEX_FALLBACK = ['上证指数', '深证成指', '创业板指']
+    function MarketBar() {
+      const [indices, setIndices] = React.useState(null) // null = 尚未加载成功
+      React.useEffect(() => {
+        let alive = true
+        const tick = async () => {
+          try {
+            const res = await call('market.index')
+            if (!alive) return
+            // 兼容裸数组与 { indices: [...] } 两种返回形态
+            const list = Array.isArray(res) ? res : Array.isArray(res?.indices) ? res.indices : []
+            setIndices(list.length ? list : null)
+          } catch { if (alive) setIndices(null) } // 404 / 报错：显示 '—'，不占位跳动
+        }
+        tick()
+        const timer = setInterval(tick, 10_000)
+        return () => { alive = false; clearInterval(timer) }
+      }, [])
+      const slots = (indices ?? INDEX_FALLBACK.map((name) => ({ name })))
+      return h('div', {
+        style: { display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: '2px 16px', marginBottom: 8, fontSize: 12 },
+        title: '大盘指数 · 每 10 秒刷新',
+      },
+        ...slots.map((it, i) => h('span', { key: i, style: { display: 'inline-flex', alignItems: 'baseline', gap: 6, whiteSpace: 'nowrap' } },
+          h('span', { style: { color: T.muted } }, it?.name ?? INDEX_FALLBACK[i] ?? '—'),
+          h('span', { style: { fontFamily: 'ui-monospace, Menlo, monospace' } },
+            it?.price != null && Number.isFinite(Number(it.price)) ? Number(it.price).toFixed(2) : '—'),
+          h('span', { style: { color: pctColor(Number(it?.changePercent)), minWidth: 54 } },
+            fmtPct(it?.changePercent == null ? null : Number(it.changePercent)))))
+      )
+    }
+
+    // webhook 推送设置：内联面板（非 modal），读写 webhook.get / webhook.set；接口不可用时提示功能不可用
+    function WebhookPanel({ onClose, notify }) {
+      const [url, setUrl] = React.useState('')
+      const [enabled, setEnabled] = React.useState(false)
+      const [unavailable, setUnavailable] = React.useState(false)
+      const [err, setErr] = React.useState('')
+      const [saving, setSaving] = React.useState(false)
+      React.useEffect(() => {
+        let alive = true
+        call('webhook.get').then((res) => {
+          if (!alive) return
+          setUrl(typeof res?.url === 'string' ? res.url : '')
+          setEnabled(Boolean(res?.enabled))
+        }).catch(() => { if (alive) setUnavailable(true) })
+        return () => { alive = false }
+      }, [])
+      const save = async () => {
+        setSaving(true); setErr('')
+        try {
+          await call('webhook.set', { url: url.trim(), enabled })
+          notify({ tone: 'ok', text: '推送设置已保存' })
+          onClose()
+        } catch (e) {
+          setErr(`保存失败：${String(e.message || e)}`)
+        } finally { setSaving(false) }
+      }
+      return h('div', { style: { border: `1px dashed ${T.border}`, borderRadius: 8, padding: '8px 10px', marginBottom: 10 } },
+        h('div', { style: { ...S.spread, marginBottom: 6 } },
+          h('span', { style: S.title }, '告警推送（Webhook）'),
+          h('button', { style: { ...S.btn, borderColor: 'transparent', color: T.muted }, onClick: onClose }, '收起 ▴')),
+        unavailable
+          ? h('div', { style: { ...S.muted, color: T.err } }, '推送功能不可用（接口未就绪），请稍后再试。')
+          : h('div', null,
+              h('div', { style: S.row },
+                h('input', {
+                  style: S.input, value: url, placeholder: 'Webhook URL，如 https://example.com/hook',
+                  onChange: (e) => setUrl(e.target.value),
+                }),
+                h('button', {
+                  style: { ...S.btn, ...selStyle(enabled) },
+                  title: enabled ? '已启用：告警触发时推送到该 URL' : '已停用：点击启用推送',
+                  onClick: () => setEnabled((v) => !v),
+                }, enabled ? '已启用' : '已停用'),
+                h('button', { style: S.btnBrand, disabled: saving, onClick: save }, saving ? '保存中…' : '保存')),
+              h('div', { style: { ...S.muted, fontSize: 11, marginTop: 4 } }, '告警触发时向该 URL 发送 POST 请求，通知内容与告警记录一致。'),
+              err ? h('div', { style: { ...S.muted, color: T.err, marginTop: 4 } }, err) : null))
+    }
+
     function App() {
       const [tab, setTab] = React.useState('watch')
       const [data, setData] = React.useState(null)
@@ -144,6 +226,7 @@ window.__ModuleLoader__.load({
       const [form, setForm] = React.useState(null) // 预填的规则表单
       const [editing, setEditing] = React.useState(null) // 正在编辑的规则（null 表示未编辑）
       const [chartSymbol, setChartSymbol] = React.useState(null) // K 线页当前标的
+      const [hookOpen, setHookOpen] = React.useState(false) // webhook 推送设置面板
 
       const refresh = React.useCallback(async () => {
         try {
@@ -324,14 +407,25 @@ window.__ModuleLoader__.load({
       const unacked = events.filter((e) => !e.acked).length
 
       return h('div', { style: S.root },
+        // 顶部大盘条（tabs 之上常驻）
+        h(MarketBar),
+
         h('div', { style: { ...S.spread, marginBottom: 10 } },
           h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 10 } },
             h('span', { style: { fontSize: 16, fontWeight: 600 } }, '行情告警'),
             degraded ? h('span', { style: { ...S.pill, color: T.muted, fontSize: 10 } }, '备源降级') : null),
-          h('div', { style: S.muted, title: '告警引擎每 5 秒扫描一轮全部已武装规则；休市时段自动休眠不计入' },
-            data?.engine?.running
-              ? `引擎运行中 · 已扫描 ${data.engine.cycle} 轮 · 最近扫描 ${data.engine.lastRunAt ? new Date(data.engine.lastRunAt).toLocaleTimeString() : '—'}`
-              : '引擎未运行')),
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+            h('button', {
+              style: { ...S.btn, ...selStyle(hookOpen) },
+              title: '告警 Webhook 推送设置',
+              onClick: () => setHookOpen((v) => !v),
+            }, '推送'),
+            h('div', { style: S.muted, title: '告警引擎每 5 秒扫描一轮全部已武装规则；休市时段自动休眠不计入' },
+              data?.engine?.running
+                ? `引擎运行中 · 已扫描 ${data.engine.cycle} 轮 · 最近扫描 ${data.engine.lastRunAt ? new Date(data.engine.lastRunAt).toLocaleTimeString() : '—'}`
+                : '引擎未运行'))),
+
+        hookOpen ? h(WebhookPanel, { onClose: () => setHookOpen(false), notify: setNotice }) : null,
 
         h('div', { style: { borderBottom: `1px solid ${T.border}`, marginBottom: 12 } },
           h('button', { style: S.tab(tab === 'watch'), onClick: () => setTab('watch') }, `自选 ${watchlist.length}`),
@@ -1051,13 +1145,16 @@ window.__ModuleLoader__.load({
       const conds = [{ kind: f.kind, threshold: f.threshold, period: f.period }, ...(f.extra ?? [])]
       const hasRsi = conds.some((c) => c.kind.startsWith('rsi_'))
       const hasMa = conds.some((c) => c.kind.startsWith('ma_cross') || c.kind.startsWith('price_cross_ma'))
+      const hasAsxOnly = conds.some((c) => ASX_ONLY_KINDS.has(c.kind))
 
       const kindSelect = (value, handler, width) => h('select', { style: { ...S.input, appearance: 'auto', width, maxWidth: width }, value, onChange: handler },
         ...KIND_GROUPS.map(([group, items]) => h('optgroup', { key: group, label: group },
           ...items.map(([k, label]) => h('option', { key: k, value: k }, label)))))
       const thresholdInput = (kind, value, handler, width) => h('input', {
         style: { ...S.input, width, maxWidth: width }, type: 'number', step: 'any', value, onChange: handler,
-        placeholder: kind.startsWith('pct_') ? '如 5 表示 5%'
+        placeholder: kind === 'turnover_above' ? '如 5 表示换手 5%'
+          : kind === 'volume_ratio_above' ? '如 2 表示量比 2'
+            : kind.startsWith('pct_') ? '如 5 表示 5%'
           : kind.startsWith('rsi_') ? '0–100，如 70'
             : MA_THRESHOLD_KINDS.has(kind) ? 'MA 的 N，如 20'
               : kind.startsWith('kdj_') ? 'J 值，可为负' : '价格阈值',
@@ -1142,6 +1239,10 @@ window.__ModuleLoader__.load({
         (f.extra ?? []).length < 4
           ? h('div', { style: { ...S.row, paddingLeft: 64 } },
               h('button', { style: { ...S.btn, color: T.brand, borderColor: 'transparent' }, onClick: addExtra }, '+ 添加条件'))
+          : null,
+        hasAsxOnly
+          ? h('div', { style: { ...S.muted, fontSize: 11, paddingLeft: 64, marginTop: 2 } },
+              '换手率 / 量比条件仅 A 股标的有数据，其他市场无法触发。')
           : null,
 
         h('div', { style: S.row }, label('触发'),

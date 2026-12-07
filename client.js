@@ -263,6 +263,8 @@ window.__ModuleLoader__.load({
           } else if (event.t === 'alert') {
             setData((prev) => (prev ? { ...prev, events: [event, ...(prev.events ?? [])] } : prev))
             setNotice({ tone: 'warn', text: `🔔 ${event.summary} — ${event.detail}` })
+            // 通知侧栏角标（SidebarAlertIcon 独立订阅，收到即刷新计数）
+            window.dispatchEvent(new Event('market-alert:event'))
           }
         }
         return () => es.close()
@@ -1465,6 +1467,36 @@ window.__ModuleLoader__.load({
         h('circle', { cx: 19, cy: 5, r: 2.2 }))
     }
 
+    // 侧栏角标：未确认告警数。宿主只把图标区域交给插件，label/图钉是宿主渲染的，
+    // 所以角标只能叠在图标右上角；每 30s 轮询 + SSE 推送时由 App 广播同步。
+    function SidebarAlertIcon({ size = 18, active = false }) {
+      const [count, setCount] = React.useState(0)
+      React.useEffect(() => {
+        let alive = true
+        const tick = () => call('state').then((data) => {
+          if (!alive) return
+          setCount((data?.events ?? []).filter((e) => !e.acked).length)
+        }).catch(() => {})
+        tick()
+        const timer = setInterval(tick, 30_000)
+        const onEvent = () => tick()
+        window.addEventListener('market-alert:event', onEvent)
+        return () => { alive = false; clearInterval(timer); window.removeEventListener('market-alert:event', onEvent) }
+      }, [])
+      const dot = Math.min(size * 0.52, 13)
+      return h('span', { style: { position: 'relative', display: 'inline-flex', lineHeight: 0 } },
+        h(PanelIcon, { size, active }),
+        count > 0 ? h('span', {
+          style: {
+            position: 'absolute', top: -dot * 0.28, right: -dot * 0.55,
+            minWidth: dot, height: dot, padding: '0 3px', borderRadius: dot / 2,
+            background: '#e5484d', color: '#fff', fontSize: Math.max(9, dot * 0.66),
+            fontWeight: 600, lineHeight: `${dot}px`, textAlign: 'center',
+            boxSizing: 'border-box', pointerEvents: 'none',
+          },
+        }, count > 99 ? '99+' : String(count)) : null)
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -1474,7 +1506,7 @@ window.__ModuleLoader__.load({
 
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: 'market-alert', order: 70, label: '行情告警',
-        }, (props) => h(PanelIcon, { size: props?.size ?? 18, active: props?.active === true })))
+        }, (props) => h(SidebarAlertIcon, { size: props?.size ?? 18, active: props?.active === true })))
       },
     }
   },

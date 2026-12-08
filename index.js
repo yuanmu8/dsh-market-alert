@@ -16,7 +16,7 @@
 
 import { AlertEngine } from './lib/engine.js'
 import { normalizeSymbol } from './lib/datasource.js'
-import { RULE_KINDS, ruleSummary } from './lib/shared.js'
+import { RULE_KINDS, ruleSummary, sma } from './lib/shared.js'
 import { StateStore, DATA_DIR, MAX_RULES } from './lib/store.js'
 import { Notifier } from './lib/webhook.js'
 
@@ -38,6 +38,19 @@ const GROUP_MAX = 16
 const PARAM_MIN = 2
 const PARAM_MAX = 250
 const PARAM_LABELS = { rsiPeriod: 'RSI 周期', maFast: 'MA 快线', maSlow: 'MA 慢线' }
+
+/** 多周期多空判断的结果缓存：按标的集合缓存 60s。 */
+const trendCache = {
+  map: new Map(),
+  get(symbols) {
+    return this.map.get(symbols.join('|'))
+  },
+  set(symbols, value) {
+    const key = symbols.join('|')
+    if (this.map.size > 50) this.map.clear()
+    this.map.set(key, value)
+  },
+}
 
 /** 带业务状态码的错误：catch 统一按 error.status 回给前端。 */
 class RpcError extends Error {
@@ -504,6 +517,40 @@ export function apply(ctx, config) {
               changePercent: q.changePercent,
             }))
             return send({ ok: true, indices })
+          }
+
+          if (method === 'trend') {
+            // 多周期多空判断：收盘价在 MA5/MA10/MA20 上方的根数
+            // score 3=多（全多头排列）、2=中性、0-1=空。结果缓存 60s，避免刷爆行情源。
+            const symbols = (Array.isArray(p.symbols) ? p.symbols : []).map((s) => String(s).trim()).filter(Boolean).slice(0, 100)
+            if (!symbols.length) return send({ ok: true, trend: {} })
+            const PERIODS_TREND = ['5m', '15m', '30m', '60m', '1d', '1w', '1M']
+            const nowMs = Date.now()
+            const cached = trendCache.get(symbols)
+            if (cached && nowMs - cached.at < 60_000) return send({ ok: true, trend: cached.value })
+            const out = {}
+            for (const symbol of symbols) {
+              out[symbol] = {}
+              for (const period of PERIODS_TREND) {
+                try {
+                  const bars = await engine.provider.bars(symbol, period, 80)
+                  if (!Array.isArray(bars) || bars.length < 25) { out[symbol][period] = null; continue }
+                  const closes = bars.map((b) => b.c)
+                  const last = closes[closes.length - 1]
+                  const ma5 = sma(closes, 5)
+                  const ma10 = sma(closes, 10)
+                  const ma20 = sma(closes, 20)
+                  const lastOf = (arr) => arr[arr.length - 1]
+                  let score = 0
+                  for (const ma of [lastOf(ma5), lastOf(ma10), lastOf(ma20)]) {
+                    if (Number.isFinite(ma) && last > ma) score += 1
+                  }
+                  out[symbol][period] = { score, dir: score >= 3 ? 'up' : score <= 1 ? 'down' : 'flat' }
+                } catch { out[symbol][period] = null }
+              }
+            }
+            trendCache.set(symbols, { at: nowMs, value: out })
+            return send({ ok: true, trend: out })
           }
 
           if (method === 'bars') {

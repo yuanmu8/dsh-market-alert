@@ -408,6 +408,23 @@ window.__ModuleLoader__.load({
       const events = data?.events ?? []
       const unacked = events.filter((e) => !e.acked).length
 
+      // 多周期多空判断：自选变化时拉一次，之后每 90s 刷新（Host 侧另有 60s 缓存）
+      const [trend, setTrend] = React.useState({})
+      const trendKey = watchlist.map((w) => w.symbol).join(',')
+      React.useEffect(() => {
+        if (!trendKey) { setTrend({}); return }
+        let dead = false
+        const loadTrend = async () => {
+          try {
+            const res = await call('trend', { symbols: trendKey.split(',') })
+            if (!dead) setTrend(res.trend ?? {})
+          } catch { /* 静默：下个节拍重试 */ }
+        }
+        loadTrend()
+        const timer = setInterval(loadTrend, 90_000)
+        return () => { dead = true; clearInterval(timer) }
+      }, [trendKey])
+
       return h('div', { style: S.root },
         // 顶部大盘条（tabs 之上常驻）
         h(MarketBar),
@@ -439,7 +456,7 @@ window.__ModuleLoader__.load({
 
         tab === 'watch' ? h(WatchTab, {
           watchlist, quotes, data, groups: data?.groups, busy, searchKey, setSearchKey, hits,
-          doSearch, addWatch, removeWatch, startAlert, refresh, setWatchGroup, groupToggle,
+          doSearch, addWatch, removeWatch, startAlert, refresh, setWatchGroup, groupToggle, trend,
         }) : null,
 
         tab === 'chart' ? h(ChartTab, {
@@ -458,10 +475,33 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // 多周期多空行内标签：红=多头（score≥3）绿=空头（≤1）灰=中性
+    const TREND_TAGS = [
+      ['5m', '5分'], ['15m', '15分'], ['30m', '30分'], ['60m', '60分'], ['1d', '日'], ['1w', '周'], ['1M', '月'],
+    ]
+    const TREND_COLOR = { up: '#e53935', down: '#2ea44f', flat: 'rgba(127,127,127,0.55)' }
+
+    function TrendTags({ row }) {
+      if (!row) return h('span', { style: { ...S.muted, fontSize: 10 } }, '…')
+      return h('span', { style: { display: 'inline-flex', gap: 3 } },
+        ...TREND_TAGS.map(([period, label]) => {
+          const cell = row[period]
+          const dir = cell ? cell.dir : 'flat'
+          return h('span', {
+            key: period,
+            style: {
+              fontSize: 10, padding: '0 4px', borderRadius: 4, lineHeight: '15px',
+              color: '#fff', background: TREND_COLOR[dir], opacity: cell ? 1 : 0.4,
+            },
+            title: cell ? `${period}：MA 多空得分 ${cell.score}/3（${dir === 'up' ? '多头' : dir === 'down' ? '空头' : '中性'}）` : `${period}：数据不可用`,
+          }, label)
+        }))
+    }
+
     function WatchTab(props) {
       const {
         watchlist, quotes, busy, searchKey, setSearchKey, hits, doSearch, addWatch, removeWatch, startAlert, data,
-        groups, setWatchGroup, groupToggle,
+        groups, setWatchGroup, groupToggle, trend,
       } = props
       const [groupFilter, setGroupFilter] = React.useState('') // '' = 全部
       const [manageOpen, setManageOpen] = React.useState(false)
@@ -593,6 +633,7 @@ window.__ModuleLoader__.load({
                         : null,
                       q?.degraded ? h('span', { style: { ...S.pill, marginLeft: 6, fontSize: 10, color: T.muted } }, '备源') : null),
                     h('div', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
+                      h(TrendTags, { row: trend?.[w.symbol] }),
                       h('span', { style: { fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12.5 } },
                         q ? Number(q.price).toFixed(q.price > 100 ? 2 : 3) : '—'),
                       h('span', { style: { color: pctColor(q?.changePercent), fontSize: 12, minWidth: 52, textAlign: 'right' } },

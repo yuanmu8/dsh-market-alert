@@ -119,7 +119,7 @@ interface AlertEvent {
 
 - `POST /api/market-alert`：`{ method, payload }` JSON-RPC 风格。
   method ∈ `state | search | watch.add | watch.remove | rule.add | rule.update |
-  rule.delete | rule.ack | event.clear | webhook.get | webhook.set | market.index`。
+  rule.delete | rule.backtest | rule.ack | event.clear | webhook.get | webhook.set | market.index`。
 - `GET /api/market-alert/stream`：SSE。事件 `data: {"t":"alert",...}`（告警）、
   `{"t":"quotes", quotes:[...]}`（自选快照广播）、`{"t":"hello",...}`。页面隐藏时面板保持
   该连接，告警不依赖行情标签页可见。
@@ -154,3 +154,16 @@ interface Settings {
 - `market.index`：payload 空 → `{ indices: [{ symbol, name, price, changePercent }] }`，
   固定返回 `sh000001`（上证指数）、`sz399001`（深证成指）、`sz399006`（创业板指）。
   走数据层批量 `quotes()`（腾讯源原生支持 sh/sz 前缀代码，一次网络请求，逐源 TTL 缓存复用）。
+
+### 6.3 规则回测路由
+
+- `rule.backtest`：payload `{ id, count? }`。
+  - `id`：规则 id；不存在 → 404（语义同 `rule.get`）。
+  - `count`：拉取的历史 bar 数，默认 600，上限 2000。
+  - 快照类规则（`QUOTE_KINDS`：价格 / 涨跌幅 / 换手率 / 量比，吃 quote 不吃 bars）→ 400
+    「快照类规则暂不支持回测」。
+  - Host 用 `provider.bars(rule.symbol, rule.period, count, { keepForming: false })` 拉已收盘
+    历史 K 线；拉取失败 → 502「拉取历史 K 线失败：…」。
+  - 回放实现全部在 `lib/backtest.js`：`backtestRule(rule, bars, opts?)` →
+    `{ total, unique, nextBars, up, down, alignedWinRate }`；Host 只做校验、取数与转发。
+  - 成功返回 `{ ok: true, stats, note: '回测为 every+冷却语义的近似，历史命中率不代表未来' }`。

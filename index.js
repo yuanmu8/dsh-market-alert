@@ -16,7 +16,8 @@
 
 import { AlertEngine } from './lib/engine.js'
 import { normalizeSymbol } from './lib/datasource.js'
-import { RULE_KINDS, ruleSummary, sma, needsThresholdKind } from './lib/shared.js'
+import { RULE_KINDS, QUOTE_KINDS, ruleSummary, sma, needsThresholdKind } from './lib/shared.js'
+import { backtestRule } from './lib/backtest.js'
 import { StateStore, DATA_DIR, MAX_RULES } from './lib/store.js'
 import { Notifier } from './lib/webhook.js'
 
@@ -455,6 +456,28 @@ export function apply(ctx, config) {
             const enabled = Boolean(p.enabled)
             const updated = setRulesEnabled(store.snapshot.rules.filter((r) => ids.has(r.id)), enabled)
             return send({ ok: true, updated, rules: rulesView(), groups: groupList(store) })
+          }
+
+          // payload { id, count? }：按 every + 冷却近似回放历史 K 线，返回命中统计
+          if (method === 'rule.backtest') {
+            const rule = findRule(String(p.id ?? ''))
+            if (!rule) throw new RpcError(`规则不存在：${String(p.id ?? '')}`, 404)
+            if (QUOTE_KINDS.includes(rule.kind)) {
+              throw new RpcError('快照类规则暂不支持回测', 400)
+            }
+            const count = Math.max(30, Math.min(2000, Number(p.count) || 600))
+            let bars
+            try {
+              bars = await engine.provider.bars(rule.symbol, rule.period, count, { keepForming: false })
+            } catch (error) {
+              throw new RpcError(`拉取历史 K 线失败：${error?.message || String(error)}`, 502)
+            }
+            const stats = backtestRule(rule, Array.isArray(bars) ? bars : [])
+            return send({
+              ok: true,
+              stats,
+              note: '回测为 every+冷却语义的近似，历史命中率不代表未来',
+            })
           }
 
           if (method === 'rule.delete') {

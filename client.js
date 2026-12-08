@@ -326,12 +326,44 @@ window.__ModuleLoader__.load({
         } finally { setBusy('') }
       }
 
+      // 持仓保护：payload.protection = { positionPrice, slPct, tpPct } 时，主规则之外
+      // 并行创建止损（price_below）+ 止盈（price_above）两条 once 规则；任一失败按条报错
+      const PROTECT_LABELS = ['主规则', '止损规则', '止盈规则']
+      const protectRules = (payload, prot) => {
+        const price = Number(prot.positionPrice)
+        const sl = Number.isFinite(Number(prot.slPct)) && prot.slPct !== '' ? Number(prot.slPct) : 8
+        const tp = Number.isFinite(Number(prot.tpPct)) && prot.tpPct !== '' ? Number(prot.tpPct) : 15
+        const baseName = (payload.name || payload.symbol || '').trim()
+        const mk = (kind, threshold, tag) => ({
+          symbol: payload.symbol, kind, threshold, period: '15m', mode: 'once', cooldownMin: 5,
+          name: `${baseName} ${tag}`, note: `${tag}：基于建仓价 ${price} 自动生成`,
+        })
+        return [
+          call('rule.add', payload),
+          call('rule.add', mk('price_below', price * (1 - sl / 100), '止损')),
+          call('rule.add', mk('price_above', price * (1 + tp / 100), '止盈')),
+        ]
+      }
       const addRule = (payload) => run('rule', async () => {
-        const res = await call('rule.add', payload)
-        setNotice({ tone: 'ok', text: `规则已创建：${res.rule.name} ${ruleText(res.rule)}` })
-        setForm(null)
+        const prot = payload.protection
+        const { protection, ...main } = payload
+        if (!prot || !(Number(prot.positionPrice) > 0)) {
+          const res = await call('rule.add', main)
+          setNotice({ tone: 'ok', text: `规则已创建：${res.rule.name} ${ruleText(res.rule)}` })
+          setForm(null)
+          await refresh()
+          return
+        }
+        const results = await Promise.allSettled(protectRules(main, prot))
+        const failed = results.map((r, i) => (r.status === 'rejected' ? PROTECT_LABELS[i] : null)).filter(Boolean)
+        if (failed.length) setNotice({ tone: 'err', text: `部分规则创建失败：${failed.join('、')}未创建成功（主规则已建则以主规则为准），请检查后重试或手动补建` })
+        else {
+          setNotice({ tone: 'ok', text: '已创建主规则 + 止损/止盈保护' })
+          setForm(null)
+        }
         await refresh()
       })
+
       const toggleRule = (rule) => run('toggle', async () => {
         await call('rule.update', { id: rule.id, enabled: !rule.enabled })
         await refresh()
@@ -466,7 +498,7 @@ window.__ModuleLoader__.load({
 
         tab === 'rules' ? h(RulesTab, {
           rules, data, watchlist, form, setForm, editing, setEditing, openEdit, busy,
-          addRule, updateRule, toggleRule, deleteRule, toggleMany, deleteMany,
+          addRule, updateRule, toggleRule, deleteRule, toggleMany, deleteMany, notify: setNotice,
         }) : null,
 
         tab === 'events' ? h(EventsTab, {
@@ -1178,6 +1210,7 @@ window.__ModuleLoader__.load({
       const [f, setF] = React.useState(initial)
       const [error, setError] = React.useState('')
       const [advOpen, setAdvOpen] = React.useState(false)
+      const [protOpen, setProtOpen] = React.useState(false) // 持仓保护折叠区（默认收起）
       const set = (k) => (e) => setF((prev) => ({ ...prev, [k]: e.target.value }))
       const setExtra = (i, k) => (e) => setF((prev) => ({ ...prev, extra: prev.extra.map((c, j) => (j === i ? { ...c, [k]: e.target.value } : c)) }))
       const addExtra = () => setF((prev) => ((prev.extra ?? []).length >= 4
@@ -1230,6 +1263,18 @@ window.__ModuleLoader__.load({
         if (needsThreshold(f.kind) && minCrossRaw !== '' && !(Number.isFinite(Number(minCrossRaw)) && Number(minCrossRaw) >= 0)) {
           setError('最小穿越幅度必须是不小于 0 的数字'); return
         }
+        // 持仓保护：填了建仓价才启用；建仓价必须为正数，止损 / 止盈为非负百分比
+        const protPriceRaw = String(f.positionPrice ?? '').trim()
+        const hasProt = protPriceRaw !== ''
+        let protection = null
+        if (hasProt) {
+          const price = Number(protPriceRaw)
+          if (!(Number.isFinite(price) && price > 0)) { setError('持仓保护：建仓价必须是大于 0 的数字'); return }
+          const sl = String(f.slPct ?? '').trim() === '' ? 8 : Number(f.slPct)
+          const tp = String(f.tpPct ?? '').trim() === '' ? 15 : Number(f.tpPct)
+          if (!(Number.isFinite(sl) && sl >= 0) || !(Number.isFinite(tp) && tp >= 0)) { setError('持仓保护：止损 / 止盈百分比必须是不小于 0 的数字'); return }
+          protection = { positionPrice: price, slPct: sl, tpPct: tp }
+        }
         const extra = (f.extra ?? []).map((c) => ({
           kind: c.kind,
           threshold: needsThreshold(c.kind) ? Number(c.threshold) : 0,
@@ -1249,6 +1294,7 @@ window.__ModuleLoader__.load({
         if (extra.length) { payload.logic = f.logic; payload.extra = extra }
         if (hasRsi) payload.rsiPeriod = Number(f.rsiPeriod) || 14
         if (hasMa) { payload.maFast = Number(f.maFast) || 5; payload.maSlow = Number(f.maSlow) || 20 }
+        if (protection) payload.protection = protection
         setError('')
         onSubmit(payload)
       }
@@ -1331,6 +1377,32 @@ window.__ModuleLoader__.load({
               !hasRsi && !hasMa ? h('span', { style: S.muted }, '当前条件没有可调的指标参数（RSI / MA 类条件才有）') : null)
           : null,
 
+        // 持仓保护（可选）：填了建仓价后，创建时自动附带止损 / 止盈两条 once 保护规则
+        h('div', { style: { ...S.row } }, label('保护'),
+          h('button', { style: { ...S.btn, ...selStyle(protOpen) }, onClick: () => setProtOpen((v) => !v) },
+            protOpen ? '收起持仓保护 ▴' : '持仓保护（可选）▾')),
+        protOpen
+          ? h('div', { style: { border: `1px dashed ${T.border}`, borderRadius: 8, padding: '6px 10px', marginTop: 2 } },
+              h('div', { style: { ...S.row, flexWrap: 'wrap', gap: 8 } },
+                h('span', { style: { ...S.muted, minWidth: 64 } }, '建仓价'),
+                h('input', {
+                  style: { ...S.input, width: 110, maxWidth: 110 }, type: 'number', step: 'any',
+                  value: f.positionPrice, onChange: set('positionPrice'), placeholder: '如 12.50',
+                }),
+                h('span', { style: { ...S.muted, minWidth: 48 } }, '止损 %'),
+                h('input', {
+                  style: { ...S.input, width: 64, maxWidth: 64 }, type: 'number', step: 'any', min: 0,
+                  value: f.slPct, onChange: set('slPct'), title: '建仓价下跌该百分比时触发止损规则',
+                }),
+                h('span', { style: { ...S.muted, minWidth: 48 } }, '止盈 %'),
+                h('input', {
+                  style: { ...S.input, width: 64, maxWidth: 64 }, type: 'number', step: 'any', min: 0,
+                  value: f.tpPct, onChange: set('tpPct'), title: '建仓价上涨该百分比时触发止盈规则',
+                })),
+              h('div', { style: { ...S.muted, fontSize: 11, marginTop: 4 } },
+                `填了建仓价后创建时会一并生成两条保护规则：跌破 ${f.positionPrice && Number(f.positionPrice) > 0 ? (Number(f.positionPrice) * (1 - (Number(f.slPct) || 8) / 100)).toFixed(2) : '—'} 止损、涨破 ${f.positionPrice && Number(f.positionPrice) > 0 ? (Number(f.positionPrice) * (1 + (Number(f.tpPct) || 15) / 100)).toFixed(2) : '—'} 止盈（15m 周期 · 单次触发）。`))
+          : null,
+
         error ? h('div', { style: { ...S.muted, color: T.err, marginTop: 6 } }, error) : null,
         h('div', { style: { ...S.row, justifyContent: 'flex-end', marginTop: 6 } },
           h('button', { style: S.btn, onClick: onCancel }, '取消'),
@@ -1340,6 +1412,7 @@ window.__ModuleLoader__.load({
     const EMPTY_FORM = {
       symbol: '', name: '', kind: 'price_above', threshold: '', period: '15m', mode: 'once', cooldownMin: 5,
       logic: 'AND', extra: [], rsiPeriod: 14, maFast: 5, maSlow: 20, minCross: '',
+      positionPrice: '', slPct: 8, tpPct: 15,
     }
     // 把已有规则转成表单初值（字符串化以便受控输入）
     function formFromRule(rule) {
@@ -1357,19 +1430,46 @@ window.__ModuleLoader__.load({
         })),
         rsiPeriod: rule.rsiPeriod ?? 14, maFast: rule.maFast ?? 5, maSlow: rule.maSlow ?? 20,
         minCross: rule.minCross != null && rule.minCross !== 0 ? String(rule.minCross) : '',
+        positionPrice: '', slPct: 8, tpPct: 15,
       }
     }
 
     const STATUS_FILTERS = [['', '全部状态'], ['ARMED', '监控中'], ['TRIGGERED', '待确认'], ['COOLING', '冷却中'], ['DISABLED', '已停用']]
 
+    // 回测结果的一行可读文本：触发 N 次（冷却外 M 次）· 后 5 根上涨 X / 下跌 Y · 方向一致胜率 Z%
+    function btLine(stats) {
+      if (!stats) return ''
+      const total = stats.total ?? 0
+      const unique = stats.unique ?? 0
+      const rate = stats.alignedWinRate
+      return `触发 ${total} 次（冷却外 ${unique} 次）· 后 5 根上涨 ${stats.up ?? 0} / 下跌 ${stats.down ?? 0} · ${rate == null || !Number.isFinite(Number(rate)) ? '方向中性' : `方向一致胜率 ${Number(rate).toFixed(1)}%`}`
+    }
+
     function RulesTab({
       rules, data, watchlist, form, setForm, editing, setEditing, openEdit, busy,
-      addRule, updateRule, toggleRule, deleteRule, toggleMany, deleteMany,
+      addRule, updateRule, toggleRule, deleteRule, toggleMany, deleteMany, notify,
     }) {
       const [fSymbol, setFSymbol] = React.useState('')
       const [fStatus, setFStatus] = React.useState('')
       const [kw, setKw] = React.useState('')
       const [picked, setPicked] = React.useState([]) // 选中的规则 id
+      const [btMap, setBtMap] = React.useState({}) // rule.id -> 回测 stats
+      const [btBusyId, setBtBusyId] = React.useState('')
+
+      // 回测：call('rule.backtest', {id})，结果内联展示在规则行下方，可再次点击刷新；
+      // 报错（如快照类规则 400）走 3s 自动消失 notice（错误提示默认常驻，这里手动定时清除）
+      const runBacktest = async (rule) => {
+        if (btBusyId) return
+        setBtBusyId(rule.id)
+        try {
+          const res = await call('rule.backtest', { id: rule.id })
+          setBtMap((prev) => ({ ...prev, [rule.id]: res?.stats ?? res }))
+        } catch (e) {
+          const item = { tone: 'err', text: `回测失败：${rule.name} — ${String(e.message || e)}` }
+          notify(item)
+          setTimeout(() => notify((prev) => (prev === item ? null : prev)), 3000)
+        } finally { setBtBusyId('') }
+      }
 
       const livePicked = picked.filter((id) => rules.some((r) => r.id === id))
       const word = kw.trim().toLowerCase()
@@ -1491,10 +1591,23 @@ window.__ModuleLoader__.load({
                     h('input', { type: 'checkbox', checked: livePicked.includes(rule.id), style: { marginTop: 3 }, onChange: () => togglePick(rule.id) }),
                     body)
                   const actions = h('div', { style: { display: 'flex', gap: 6 } },
+                    h('button', {
+                      style: S.btn, disabled: Boolean(busy) || Boolean(btBusyId),
+                      title: '拉取历史 K 线回放该规则，估算触发次数与方向一致性',
+                      onClick: () => runBacktest(rule),
+                    }, btBusyId === rule.id ? '回测中…' : '回测'),
                     h('button', { style: S.btn, disabled: Boolean(busy), onClick: () => openEdit(rule) }, busy === 'get' ? '读取中…' : '编辑'),
                     h('button', { style: S.btn, disabled: Boolean(busy), onClick: () => toggleRule(rule) }, rule.enabled ? '停用' : '启用'),
                     h('button', { style: { ...S.btn, color: T.err }, disabled: Boolean(busy), onClick: () => confirmDelete(rule) }, '删除'))
-                  return h('div', { key: rule.id, style: { ...S.row, justifyContent: 'space-between', borderTop: `1px solid ${T.border}`, paddingTop: 6 } }, main, actions)
+                  const btStats = btMap[rule.id]
+                  return h('div', { key: rule.id, style: { borderTop: `1px solid ${T.border}`, paddingTop: 6 } },
+                    h('div', { style: { ...S.row, justifyContent: 'space-between' } }, main, actions),
+                    btStats
+                      ? h('div', { style: { ...S.muted, fontSize: 11, marginTop: 2, paddingLeft: 26 } },
+                          '↳ ',
+                          h('span', { style: { color: btStats.total ? T.text : T.muted } }, btLine(btStats)),
+                          h('span', { style: { marginLeft: 8, opacity: 0.7 } }, '（回测为近似估计，可再次点击刷新）'))
+                      : null)
                 }))
             : null))
     }

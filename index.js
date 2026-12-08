@@ -5,8 +5,12 @@
  * 1. 装配 StateStore（~/.dsh/market-alert/state.json）与 AlertEngine 评估循环；
  * 2. POST /api/market-alert：面板 JSON-RPC
  *      state / search / watch.* / rule.* / group.* / event.* / bars / quotes
- *      / webhook.get / webhook.set / market.index；
- * 3. GET  /api/market-alert/stream：SSE 告警流 + 自选快照广播（页面隐藏保持连接）。
+ *      / webhook.get / webhook.set / market.index
+ *      / feed.latest / feed.arm / etf.roster / etf.flow / etf.heat（事件驱动，见 contract §7）；
+ * 3. GET  /api/market-alert/stream：SSE 告警流 + 自选快照广播（页面隐藏保持连接）；
+ * 4. 快讯轮询（60s，新浪财经快讯 → 命中 ETF → 入 store 事件池）、投递目录扫描
+ *    （10s，~/.dsh/market-alert/enriched/*.json → enrichEvent → 改名 .done）、
+ *    临时规则过期清理（expiresAt < now 的规则删除）。
  *
  * 告警评估全部在 Host 侧：浏览器关闭后规则照常触发，重开面板经 SSE 收到新告警。
  *
@@ -14,17 +18,37 @@
  * 上限冲突 409；目标不存在 404；只有未预期的异常才是 500。
  */
 
+import { readdirSync, readFileSync, renameSync, existsSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { AlertEngine } from './lib/engine.js'
 import { normalizeSymbol } from './lib/datasource.js'
 import { RULE_KINDS, QUOTE_KINDS, ruleSummary, sma, needsThresholdKind } from './lib/shared.js'
 import { backtestRule } from './lib/backtest.js'
 import { StateStore, DATA_DIR, MAX_RULES } from './lib/store.js'
 import { Notifier } from './lib/webhook.js'
+import { NewsProvider } from './lib/news.js'
+import { ETF_ROSTER, matchEtfs, findEtf, EtfFlowProvider } from './lib/etf.js'
 
 export const name = 'market-alert'
 
 const ROUTE = '/api/market-alert'
 const STREAM_ROUTE = '/api/market-alert/stream'
+
+/** 快讯轮询间隔；首次启动只记 lastId 不灌历史。 */
+const FEED_POLL_MS = 60_000
+const FEED_FETCH_LIMIT = 30
+/** 投递目录扫描间隔。 */
+const ENRICH_SCAN_MS = 10_000
+/** 外部投递目录（contract §7）：文件为数组或单对象，处理成功后改名 .done。 */
+const ENRICH_DIR = join(homedir(), '.dsh', 'market-alert', 'enriched')
+/** etf.heat 并发上限。 */
+const HEAT_CONCURRENCY = 6
+/** mentions 统计窗口：近 24h。 */
+const MENTION_WINDOW_MS = 24 * 60 * 60_000
+/** 事件临时规则存活期：3 天。 */
+const ARM_TTL_MS = 3 * 24 * 60 * 60_000
+const ARM_PREFIX = '事件·'
 
 /** 面板可选周期（指标类条件用；价格 / 涨跌幅类忽略）。 */
 const PERIODS_ALLOWED = new Set(['1m', '5m', '15m', '30m', '60m', '1d', '1w', '1M'])
@@ -211,6 +235,10 @@ export function apply(ctx, config) {
   engine.start()
   ctx.effect(() => () => engine.stop())
 
+  // 事件驱动数据源（contract §7）：快讯 + ETF 资金流；构造位置跟随 engine/provider
+  const newsProvider = new NewsProvider({ logger })
+  const etfFlowProvider = new EtfFlowProvider({ logger })
+
   // Webhook 推送（task-5）：在 host 侧包装 store.pushEvent（引擎所有新事件唯一入口）。
   // 推送严格 fire-and-forget：配置未启用/URL 为空跳过，失败只 warn，绝不阻塞评估循环与 SSE。
   const notifier = new Notifier({ logger })
@@ -256,6 +284,289 @@ export function apply(ctx, config) {
     return updated
   }
 
+  /**
+   * 规则唯一入口：校验 + 归一化 + 上限检查（rule.add 与 feed.arm 临时规则共用，不绕过）。
+   * extraFields 直接并入规则对象（临时规则的 eventId / expiresAt）。
+   * 校验失败抛 RpcError（400），上限 409；标的无法识别抛 400。
+   */
+  const buildRule = (p, extraFields = {}) => {
+    const rawSymbol = cleanText(p.symbol, SYMBOL_MAX)
+    const norm = normalizeSymbol(rawSymbol)
+    if (!norm) throw new RpcError(`无法识别的标的：${rawSymbol}`, 400)
+    const period = String(p.period ?? DEFAULT_PERIOD)
+    assertPeriod(period)
+    const main = normalizeCondition({ kind: p.kind, threshold: p.threshold, period }, period, '')
+    const extra = normalizeExtra(p.extra, period)
+    const params = normalizeParams(p)
+    const minCross = normalizeMinCross(p.minCross)
+    if (store.snapshot.rules.length >= MAX_RULES) {
+      throw new RpcError(`规则数已达上限 ${MAX_RULES} 条，请先清理失效规则`, 409)
+    }
+    const rule = {
+      id: `rule_${Math.random().toString(16).slice(2, 10)}`,
+      symbol: norm.symbol,
+      name: cleanText(p.name, NAME_MAX) || norm.symbol,
+      kind: main.kind,
+      threshold: main.threshold ?? null,
+      period: main.period,
+      mode: p.mode === 'every' ? 'every' : 'once',
+      cooldownMin: Math.max(1, Math.min(1440, Number(p.cooldownMin) || 5)),
+      enabled: p.enabled !== false,
+      group: cleanText(p.group, GROUP_MAX) || watchOf(norm.symbol)?.group || '',
+      ...params,
+      createdAt: Date.now(),
+      ...extraFields,
+    }
+    if (minCross !== undefined) rule.minCross = minCross
+    if (extra.length) {
+      rule.logic = assertLogic(p.logic)
+      rule.extra = extra
+    } else if (p.logic !== undefined) {
+      rule.logic = assertLogic(p.logic)
+    }
+    return rule
+  }
+
+  const addRuleOr409 = (rule) => {
+    try { store.addRule(rule) } catch (error) { throw new RpcError(error?.message || String(error), 409) }
+    return rule
+  }
+
+  // ---- 事件驱动：快讯 / 投递 / 临时规则 -----------------------------------
+
+  /** store 的 feed 方法由 lib/store.js 提供；缺失时（旧版 store）降级为空，不让路由 500。 */
+  const feedCall = (fn, fallback, ...args) => {
+    if (typeof store[fn] !== 'function') return fallback
+    try { return store[fn](...args) } catch (error) {
+      logger.warn(`[market-alert] store.${fn} failed: ${error?.message ?? error}`)
+      return fallback
+    }
+  }
+
+  /** 事件池快照（供 state 摘要 / mentions 统计）。 */
+  const allFeedEvents = () => {
+    const list = feedCall('listEvents', [], { limit: 10_000 })
+    return Array.isArray(list) ? list : []
+  }
+
+  const feedSummary = () => {
+    const events = allFeedEvents()
+    return { count: events.length, unenriched: events.filter((e) => !e.enriched).length }
+  }
+
+  /** 近 24h feed 事件命中各 ETF 的条数：Map<symbol, count>。 */
+  const mentionCounts = () => {
+    const since = Date.now() - MENTION_WINDOW_MS
+    const counts = new Map()
+    for (const e of allFeedEvents()) {
+      // feed 条目自带 timeMs（ms）；兜底 at；都没有视为在窗口内
+      const raw = e?.timeMs ?? e?.at
+      if (raw !== undefined && raw !== null) {
+        const at = Number(raw)
+        if (Number.isFinite(at) && at > 0 && at < since) continue
+      }
+      for (const etf of Array.isArray(e.etfs) ? e.etfs : []) {
+        const symbol = typeof etf === 'string' ? etf : etf?.symbol
+        if (!symbol) continue
+        counts.set(symbol, (counts.get(symbol) ?? 0) + 1)
+      }
+    }
+    return counts
+  }
+
+  /** 快讯轮询：首次只记 lastId；之后新条目附 etfs 入库。失败只 warn。 */
+  let lastFeedId = null
+  let feedPrimed = false
+  const pollFeed = async () => {
+    try {
+      const items = await newsProvider.latest({ limit: FEED_FETCH_LIMIT })
+      const list = Array.isArray(items) ? items : []
+      if (!list.length) return
+      if (!feedPrimed) {
+        lastFeedId = list[0]?.id ?? null
+        feedPrimed = true
+        logger.info(`[market-alert] feed primed, lastId=${lastFeedId}`)
+        return
+      }
+      const cut = lastFeedId === null ? -1 : list.findIndex((e) => e?.id === lastFeedId)
+      const fresh = cut === -1 ? list : list.slice(0, cut)
+      if (!fresh.length) return
+      const enriched = fresh.map((e) => ({ ...e, etfs: matchEtfs(String(e?.title ?? e?.text ?? e?.summary ?? '')) }))
+      feedCall('addFeedEvents', 0, enriched)
+      lastFeedId = list[0]?.id ?? lastFeedId
+      logger.info(`[market-alert] feed +${enriched.length} events (etf hits ${enriched.filter((e) => e.etfs?.length).length})`)
+    } catch (error) {
+      logger.warn(`[market-alert] feed poll failed: ${error?.message ?? error}`)
+    }
+  }
+
+  /** 投递目录扫描：*.json（数组或单对象）→ enrichEvent → 成功改名 .done。目录不存在跳过。 */
+  const scanEnriched = () => {
+    if (typeof store.enrichEvent !== 'function') return
+    try {
+      if (!existsSync(ENRICH_DIR)) return
+      const stat = statSync(ENRICH_DIR)
+      if (!stat.isDirectory()) return
+      for (const file of readdirSync(ENRICH_DIR)) {
+        if (!file.toLowerCase().endsWith('.json')) continue
+        const full = join(ENRICH_DIR, file)
+        let items
+        try {
+          const parsed = JSON.parse(readFileSync(full, 'utf8'))
+          items = Array.isArray(parsed) ? parsed : [parsed]
+        } catch (error) {
+          logger.warn(`[market-alert] enriched/${file} invalid JSON, skipped: ${error?.message ?? error}`)
+          continue
+        }
+        let applied = 0
+        const failed = []
+        for (const item of items) {
+          const id = String(item?.id ?? '')
+          if (!id || !item?.enriched || typeof item.enriched !== 'object') { failed.push(id || '?'); continue }
+          try {
+            // store 契约：enrichEvent(id, patch) 读 patch.enriched 合并、其余字段并入事件；返回事件，id 不存在返回 null
+            const result = store.enrichEvent(id, item)
+            if (!result) failed.push(id)
+            else applied += 1
+          } catch (error) {
+            failed.push(id)
+            logger.warn(`[market-alert] enrichEvent(${id}) failed: ${error?.message ?? error}`)
+          }
+        }
+        // 全部条目都处理过才改名 .done；部分失败则留下，下轮重试（已 enrich 的重复应用是幂等覆盖）
+        if (failed.length) {
+          logger.warn(`[market-alert] enriched/${file}: ${applied} applied, ${failed.length} failed (${failed.slice(0, 5).join(',')})`)
+          continue
+        }
+        try {
+          renameSync(full, `${full}.done`)
+        } catch (error) {
+          logger.warn(`[market-alert] enriched/${file} rename failed: ${error?.message ?? error}`)
+        }
+      }
+    } catch (error) {
+      logger.warn(`[market-alert] enriched scan failed: ${error?.message ?? error}`)
+    }
+  }
+
+  /** 临时规则过期清理：expiresAt < now 的规则直接删除。返回删除条数。 */
+  const purgeExpiredRules = () => {
+    const now = Date.now()
+    let removed = 0
+    for (const rule of [...store.snapshot.rules]) {
+      const exp = Number(rule.expiresAt)
+      if (Number.isFinite(exp) && exp > 0 && exp < now) {
+        store.deleteRule(rule.id)
+        removed += 1
+      }
+    }
+    if (removed) logger.info(`[market-alert] purged ${removed} expired event rules`)
+    return removed
+  }
+
+  const feedTimer = setInterval(() => {
+    pollFeed().catch(() => {})
+    purgeExpiredRules()
+  }, FEED_POLL_MS)
+  if (feedTimer.unref) feedTimer.unref()
+  ctx.effect(() => () => clearInterval(feedTimer))
+
+  const enrichTimer = setInterval(scanEnriched, ENRICH_SCAN_MS)
+  if (enrichTimer.unref) enrichTimer.unref()
+  ctx.effect(() => () => clearInterval(enrichTimer))
+
+  // 启动即跑一轮：投递目录 / 过期规则清理不等到第一个 tick
+  scanEnriched()
+  purgeExpiredRules()
+  pollFeed().catch(() => {})
+
+  /**
+   * etf.heat 结果级缓存：东财 fflow 接口有连接级限频（连续十余次即 ECONNRESET），
+   * 而 UI 每 30s 轮询一次 × 25 只，仅靠 provider 的 60s TTL 必然触发封禁。
+   * 这里整表缓存 5 分钟，并发请求共用同一次拉取（single-flight）。
+   */
+  const heatCache = { at: 0, rows: null, pending: null }
+  const HEAT_TTL = 5 * 60_000
+  const etfHeatCached = () => {
+    if (heatCache.rows && Date.now() - heatCache.at < HEAT_TTL) return Promise.resolve(heatCache.rows)
+    if (heatCache.pending) return heatCache.pending
+    heatCache.pending = etfHeat()
+      .then((rows) => { heatCache.rows = rows; heatCache.at = Date.now(); return rows })
+      .finally(() => { heatCache.pending = null })
+    return heatCache.pending
+  }
+
+  /** etf.heat：按并发上限分批拉 flow，mentions 来自近 24h feed 命中。 */
+  const etfHeat = async () => {
+    const roster = Array.isArray(ETF_ROSTER) ? ETF_ROSTER : []
+    const mentions = mentionCounts()
+    const rows = new Array(roster.length)
+    let cursor = 0
+    const worker = async () => {
+      while (cursor < roster.length) {
+        const index = cursor
+        cursor += 1
+        const etf = roster[index] ?? {}
+        const symbol = String(etf.symbol ?? '')
+        const base = {
+          symbol,
+          name: etf.name ?? symbol,
+          sector: etf.sector ?? '',
+          todayMainNet: null,
+          pct: null,
+          mentions: mentions.get(symbol) ?? mentions.get(String(etf.code ?? '')) ?? 0,
+        }
+        if (!symbol) { rows[index] = base; continue }
+        try {
+          const flow = await etfFlowProvider.flow(symbol)
+          rows[index] = {
+            ...base,
+            todayMainNet: flow?.todayMainNet ?? null,
+            pct: flow?.todayPct ?? flow?.pct ?? null,
+            ...(flow?.days?.length ? { days: flow.days.length } : {}),
+          }
+        } catch (error) {
+          rows[index] = { ...base, error: error?.message || String(error) }
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(HEAT_CONCURRENCY, roster.length) }, worker))
+    return rows
+  }
+
+  /** feed.arm：为事件关联的首只 ETF 建临时规则；同一事件重复 arm 返回已有规则。 */
+  const armFeedEvent = (id) => {
+    const event = typeof store.feedEvent === 'function' ? store.feedEvent(id) : allFeedEvents().find((e) => e?.id === id)
+    if (!event) throw new RpcError(`事件不存在：${id}`, 404)
+    const existing = store.snapshot.rules.find((r) => r.eventId === id && !(Number(r.expiresAt) > 0 && Number(r.expiresAt) < Date.now()))
+    if (existing) return { rule: ruleWithState(existing), reused: true }
+    const first = Array.isArray(event.etfs) ? event.etfs[0] : null
+    if (!first) throw new RpcError('该事件未关联 ETF', 400)
+    const rawSymbol = typeof first === 'string' ? first : first.symbol
+    // ROSTER 的 symbol 是裸 6 位代码，matchEtfs 原样返回；51/58/56 → SH，15/16 → SZ，
+    // 与 datasource.normalizeSymbol 的 ETF 前缀规则一致，统一走它（也兼容已带后缀的输入）
+    const norm = normalizeSymbol(String(rawSymbol))
+    if (!norm) throw new RpcError(`无法识别的标的：${rawSymbol}`, 400)
+    const etf = findEtf(norm.symbol)
+    const name = `${ARM_PREFIX}${cleanText(etf?.name ?? first?.name ?? norm.symbol, NAME_MAX)}`
+    const rule = buildRule(
+      {
+        symbol: norm.symbol,
+        name,
+        kind: 'pct_above',
+        threshold: 2,
+        period: '15m',
+        mode: 'every',
+        cooldownMin: 30,
+        group: etf?.sector ?? '',
+      },
+      { eventId: id, expiresAt: Date.now() + ARM_TTL_MS },
+    )
+    addRuleOr409(rule)
+    logger.info(`[market-alert] armed event ${id} → ${rule.id} (${rule.symbol})`)
+    return { rule: ruleWithState(rule), reused: false }
+  }
+
   ctx.inject(['connection'], (connectionCtx) => {
     connectionCtx.connection.fetch.register({
       path: ROUTE,
@@ -282,6 +593,7 @@ export function apply(ctx, config) {
               events: snapshot.events,
               settings: snapshot.settings ?? { webhookUrl: '', webhookEnabled: false },
               groups: groupList(store),
+              feed: feedSummary(),
               engine: {
                 running: engine.timer !== null,
                 cycle: engine.cycle,
@@ -343,39 +655,7 @@ export function apply(ctx, config) {
 
           // payload { symbol, kind, threshold, period, name?, logic?, extra?, rsiPeriod?, maFast?, maSlow?, mode?, cooldownMin?, enabled?, group? }
           if (method === 'rule.add') {
-            const rawSymbol = cleanText(p.symbol, SYMBOL_MAX)
-            const norm = normalizeSymbol(rawSymbol)
-            if (!norm) return send({ ok: false, error: `无法识别的标的：${rawSymbol}` }, 400)
-            const period = String(p.period ?? DEFAULT_PERIOD)
-            assertPeriod(period)
-            const main = normalizeCondition({ kind: p.kind, threshold: p.threshold, period }, period, '')
-            const extra = normalizeExtra(p.extra, period)
-            const params = normalizeParams(p)
-            const minCross = normalizeMinCross(p.minCross)
-            if (store.snapshot.rules.length >= MAX_RULES) {
-              throw new RpcError(`规则数已达上限 ${MAX_RULES} 条，请先清理失效规则`, 409)
-            }
-            const rule = {
-              id: `rule_${Math.random().toString(16).slice(2, 10)}`,
-              symbol: norm.symbol,
-              name: cleanText(p.name, NAME_MAX) || norm.symbol,
-              kind: main.kind,
-              threshold: main.threshold ?? null,
-              period: main.period,
-              mode: p.mode === 'every' ? 'every' : 'once',
-              cooldownMin: Math.max(1, Math.min(1440, Number(p.cooldownMin) || 5)),
-              enabled: p.enabled !== false,
-              group: cleanText(p.group, GROUP_MAX) || watchOf(norm.symbol)?.group || '',
-              ...params,
-              createdAt: Date.now(),
-            }
-            if (minCross !== undefined) rule.minCross = minCross
-            if (extra.length) {
-              rule.logic = assertLogic(p.logic)
-              rule.extra = extra
-            } else if (p.logic !== undefined) {
-              rule.logic = assertLogic(p.logic)
-            }
+            const rule = buildRule(p)
             try { store.addRule(rule) } catch (error) { throw new RpcError(error?.message || String(error), 409) }
             return send({ ok: true, rule: ruleWithState(rule) })
           }
@@ -605,6 +885,47 @@ export function apply(ctx, config) {
           if (method === 'quotes') {
             const quotes = await engine.snapshotFor((Array.isArray(p.symbols) ? p.symbols : []).slice(0, 100))
             return send({ ok: true, quotes })
+          }
+
+          // ---- 事件驱动（contract §7） ---------------------------------------
+
+          // payload { limit?=50, enrichedOnly? } → { events, unenriched }
+          if (method === 'feed.latest') {
+            const limit = Math.max(1, Math.min(500, Number(p.limit) || 50))
+            const enrichedOnly = Boolean(p.enrichedOnly)
+            const events = feedCall('listEvents', [], { limit, enrichedOnly })
+            return send({ ok: true, events, unenriched: feedSummary().unenriched })
+          }
+
+          // payload { id } → { rule, reused }；事件无 → 404；未关联 ETF → 400
+          if (method === 'feed.arm') {
+            const id = String(p.id ?? '')
+            if (!id) throw new RpcError('缺少事件 id')
+            const { rule, reused } = armFeedEvent(id)
+            return send({ ok: true, rule, reused, groups: groupList(store) })
+          }
+
+          if (method === 'etf.roster') {
+            return send({ ok: true, roster: ETF_ROSTER })
+          }
+
+          // payload { symbol } → flow（单只 ETF 资金流）
+          if (method === 'etf.flow') {
+            const symbol = String(p.symbol ?? '').trim()
+            if (!symbol) throw new RpcError('缺少 symbol')
+            let flow
+            try {
+              flow = await etfFlowProvider.flow(symbol)
+            } catch (error) {
+              throw new RpcError(`拉取 ETF 资金流失败：${error?.message || String(error)}`, 502)
+            }
+            return send({ ok: true, symbol, flow })
+          }
+
+          // payload {} → { heat: [{ symbol, name, sector, todayMainNet, pct, mentions }] }，并发 6
+          if (method === 'etf.heat') {
+            const heat = await etfHeatCached()
+            return send({ ok: true, heat, at: Date.now() })
           }
 
           return send({ ok: false, error: `unknown method: ${method}` }, 404)

@@ -1,9 +1,11 @@
 /**
  * dsh-market-alert — Client 半（面板 UI）。
  *
- * 三个标签页：自选 / 告警规则 / 告警记录。
+ * 标签页：自选 / K 线 / 事件 / 告警规则 / 告警记录。
  * 告警流走独立 SSE 连接（/api/market-alert/stream），页面隐藏也保持；
  * 自选快照由 Host 定期广播或手动刷新获取。
+ * 「事件」页（tab key 'feed'，'events' 已被告警记录占用）：板块热度 / 事件流 / 布防，
+ * 数据来自 feed.latest / etf.heat / etf.flow / feed.arm，接口未就绪时优雅降级。
  */
 window.__ModuleLoader__.load({
   id: 'dsh-market-alert',
@@ -481,6 +483,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { borderBottom: `1px solid ${T.border}`, marginBottom: 12 } },
           h('button', { style: S.tab(tab === 'watch'), onClick: () => setTab('watch') }, `自选 ${watchlist.length}`),
           h('button', { style: S.tab(tab === 'chart'), onClick: () => setTab('chart') }, 'K 线'),
+          h('button', { style: S.tab(tab === 'feed'), onClick: () => setTab('feed') }, '事件'),
           h('button', { style: S.tab(tab === 'rules'), onClick: () => setTab('rules') }, `告警规则 ${rules.length}`),
           h('button', { style: S.tab(tab === 'events'), onClick: () => setTab('events') }, `告警记录 ${unacked ? `(${unacked} 未确认)` : ''}`)),
 
@@ -495,6 +498,8 @@ window.__ModuleLoader__.load({
           watchlist, quotes, events, defaultSymbol: chartSymbol ?? watchlist[0]?.symbol ?? '',
           onSymbolChange: setChartSymbol,
         }) : null,
+
+        tab === 'feed' ? h(FeedTab, { notify: setNotice }) : null,
 
         tab === 'rules' ? h(RulesTab, {
           rules, data, watchlist, form, setForm, editing, setEditing, openEdit, busy,
@@ -1612,6 +1617,260 @@ window.__ModuleLoader__.load({
                           h('span', { style: { marginLeft: 8, opacity: 0.7 } }, '（回测为近似估计，可再次点击刷新）'))
                       : null)
                 }))
+            : null))
+    }
+
+    // ───────── 事件页：板块热度 / 事件流 / 布防 ─────────
+    // Host 并行开发：所有路由字段均用可选链容错，404 / 报错统一显示「接口未就绪」
+    const FEED_FILTERS = [['all', '全部'], ['enriched', '仅已梳理'], ['etf', '仅带ETF']]
+    const SENTIMENT_LABEL = { 1: ['看多', T.up], 0: ['中性', T.muted], '-1': ['看空', T.down] }
+    const GAP_LABEL = { ok: ['价格未反应', T.ok], 'priced-in': ['利好出尽风险', T.err], unknown: ['预期差未知', T.muted] }
+    const NOT_READY = '接口未就绪'
+
+    // 主力净流入：Host 以元为单位，展示为亿（正红负绿）；兼容已经是亿的返回（|v| < 1e4）
+    function fmtYi(v) {
+      if (v === null || v === undefined || !Number.isFinite(Number(v))) return '—'
+      const n = Number(v)
+      const yi = Math.abs(n) >= 1e4 ? n / 1e8 : n
+      return `${yi >= 0 ? '+' : ''}${yi.toFixed(2)}亿`
+    }
+    const flowColor = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? T.muted : Number(v) >= 0 ? T.up : T.down)
+
+    // 事件时间：HH:MM；无法解析时原样返回
+    function hhmm(t) {
+      if (!t) return '--:--'
+      const d = new Date(t)
+      if (Number.isNaN(d.getTime())) return typeof t === 'string' ? t.slice(11, 16) || t : '--:--'
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+    }
+
+    // 板块热度横条：按 mentions 降序；点击格子过滤事件流到该板块
+    function SectorHeatBar({ heat, active, onPick }) {
+      const list = (Array.isArray(heat) ? heat : [])
+        .map((x) => ({ ...(x ?? {}) }))
+        .sort((a, b) => (Number(b?.mentions) || 0) - (Number(a?.mentions) || 0))
+      if (!list.length) return h('div', { style: S.muted }, `${NOT_READY}：暂无板块热度数据`)
+      return h('div', {
+        style: { display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 4 },
+        role: 'listbox', title: '近 24h 提及数 · 今日主力净流入 · 涨跌幅；点击过滤到该板块',
+      },
+      ...list.map((s, i) => {
+        const on = active === (s?.sector ?? '')
+        return h('button', {
+          key: s?.sector ?? `s-${i}`,
+          style: {
+            ...S.btn, flex: '0 0 auto', minWidth: 128, textAlign: 'left', padding: '6px 10px',
+            display: 'flex', flexDirection: 'column', gap: 2, alignItems: 'stretch',
+            ...selStyle(on),
+          },
+          onClick: () => onPick(on ? '' : s?.sector ?? ''),
+        },
+        h('span', { style: { fontSize: 12.5, color: on ? T.brand : T.text } }, s?.sector ?? s?.name ?? '—',
+          h('span', { style: { ...S.muted, marginLeft: 6, fontSize: 11 } }, `${s?.mentions ?? 0} 次提及`)),
+        h('span', { style: { display: 'flex', justifyContent: 'space-between', fontSize: 11, fontFamily: 'ui-monospace, Menlo, monospace' } },
+          h('span', { style: { color: flowColor(s?.todayMainNet) } }, fmtYi(s?.todayMainNet)),
+          h('span', { style: { color: pctColor(Number(s?.pct)) } }, fmtPct(s?.pct == null ? null : Number(s.pct)))))
+      }))
+    }
+
+    // ETF pill 下方的小行：近 5 日主力净流入 mini 条（etf.flow，接口未就绪时显示占位）
+    function FlowMini({ symbol }) {
+      const [state, setState] = React.useState({ status: 'loading', list: [] })
+      React.useEffect(() => {
+        let alive = true
+        call('etf.flow', { symbol })
+          .then((res) => {
+            if (!alive) return
+            const raw = Array.isArray(res) ? res : res?.flow ?? res?.items ?? res?.days ?? res?.data
+            const list = (Array.isArray(raw) ? raw : [])
+              .slice(-5)
+              .map((it) => ({
+                label: String(it?.date ?? it?.day ?? it?.t ?? '').slice(5),
+                value: Number(it?.mainNet ?? it?.net ?? it?.netInflow ?? it?.value),
+              }))
+            setState({ status: list.length ? 'ok' : 'empty', list })
+          })
+          .catch(() => { if (alive) setState({ status: 'err', list: [] }) })
+        return () => { alive = false }
+      }, [symbol])
+      if (state.status === 'loading') return h('div', { style: { ...S.muted, fontSize: 11, padding: '2px 0' } }, '近 5 日主力净流入…')
+      if (state.status !== 'ok') return h('div', { style: { ...S.muted, fontSize: 11, padding: '2px 0' } }, `近 5 日主力净流入：${NOT_READY}`)
+      const max = Math.max(...state.list.map((x) => Math.abs(Number.isFinite(x.value) ? x.value : 0)), 1)
+      return h('div', { style: { display: 'flex', gap: 8, alignItems: 'flex-end', padding: '4px 0 2px', fontSize: 10.5 } },
+        ...state.list.map((x, i) => {
+          const v = Number.isFinite(x.value) ? x.value : null
+          const hgt = v === null ? 2 : Math.max(2, Math.round((Math.abs(v) / max) * 22))
+          return h('span', { key: `${x.label}-${i}`, style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2, minWidth: 34 }, title: `${x.label} 主力净流入 ${v === null ? '—' : fmtYi(v)}` },
+            h('span', { style: { color: flowColor(v), fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 9.5 } }, v === null ? '—' : fmtYi(v)),
+            h('span', { style: { width: 14, height: hgt, borderRadius: 2, background: v === null ? T.muted : flowColor(v), opacity: 0.85 } }),
+            h('span', { style: { color: T.muted, fontSize: 9.5 } }, x.label || '—'))
+        }))
+    }
+
+    // 单条事件卡片：时间 + 标题 + tags + ETF pill（点击展开 mini 条）+ 梳理展开区 + 布防按钮
+    function EventCard({ ev, onArm, arming }) {
+      const [openEtf, setOpenEtf] = React.useState(null) // 展开中的 ETF symbol
+      const etfs = Array.isArray(ev?.etfs) ? ev.etfs.filter(Boolean) : []
+      const tags = Array.isArray(ev?.tags) ? ev.tags.filter((t) => t != null && t !== '') : []
+      const en = ev?.enriched
+      const armed = ev?.armed === true
+      const [sentText, sentColor] = SENTIMENT_LABEL[String(en?.sentiment)] ?? SENTIMENT_LABEL['0']
+      const [gapText, gapColor] = GAP_LABEL[en?.expectationGap] ?? GAP_LABEL.unknown
+      const strength = Math.min(5, Math.max(0, Math.round(Number(en?.strength) || 0)))
+      const chains = Array.isArray(en?.chains) ? en.chains.filter(Boolean) : []
+      const sectors = Array.isArray(en?.sectors) ? en.sectors.filter(Boolean) : []
+      return h('div', { style: { ...S.card, marginBottom: 8 } },
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'flex-start' } },
+          h('span', { style: { ...S.muted, fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12, paddingTop: 1, whiteSpace: 'nowrap' }, title: ev?.time ? new Date(ev.time).toLocaleString() : '' }, hhmm(ev?.time)),
+          h('div', { style: { flex: 1, minWidth: 0 } },
+            h('div', { style: { fontSize: 13, fontWeight: 500, lineHeight: 1.4, wordBreak: 'break-word' } }, ev?.title ?? '（无标题）'),
+            tags.length
+              ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 } },
+                  ...tags.map((t, i) => h('span', { key: `${t}-${i}`, style: { ...S.pill, fontSize: 10, color: T.muted } }, t)))
+              : null,
+            etfs.length
+              ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 } },
+                  ...etfs.map((e, i) => {
+                    const sym = e?.symbol ?? ''
+                    const on = openEtf === sym
+                    return h('button', {
+                      key: `${sym}-${i}`,
+                      style: { ...S.pill, cursor: 'pointer', font: 'inherit', background: 'transparent', fontSize: 10.5, padding: '1px 8px', ...selStyle(on) },
+                      title: `${e?.name ?? ''} ${e?.sector ?? ''}${e?.hits ? ` · 关联 ${e.hits} 次` : ''}：点击查看近 5 日主力净流入`,
+                      onClick: () => setOpenEtf(on ? null : sym),
+                    }, `${e?.name ?? sym}${e?.hits ? ` ×${e.hits}` : ''}`)
+                  }))
+              : null,
+            openEtf ? h(FlowMini, { key: `flow-${openEtf}`, symbol: openEtf }) : null,
+            // 梳理展开区
+            en
+              ? h('div', { style: { marginTop: 6, padding: '6px 8px', borderLeft: `2px solid ${T.border}`, fontSize: 12 } },
+                  h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 } },
+                    h('span', { style: { ...S.pill, fontSize: 10.5, color: sentColor, borderColor: sentColor } }, `情绪 ${sentText}`),
+                    h('span', { style: { ...S.pill, fontSize: 10.5 }, title: `强度 ${strength}/5` }, `强度 ${'★'.repeat(strength)}${'☆'.repeat(5 - strength)}`),
+                    h('span', { style: { ...S.pill, fontSize: 10.5, color: gapColor, borderColor: gapColor }, title: '预期差：价格是否已反映该事件' }, gapText),
+                    sectors.length ? h('span', { style: S.muted, fontSize: 11 }, `板块 ${sectors.join(' / ')}`) : null,
+                    en.enrichedAt ? h('span', { style: { ...S.muted, fontSize: 10.5, marginLeft: 'auto' }, title: new Date(en.enrichedAt).toLocaleString() }, `${relTime(en.enrichedAt)}梳理`) : null),
+                  chains.length
+                    ? h('div', { style: { marginTop: 4 } },
+                        ...chains.map((c, i) => h('div', { key: `c-${i}`, style: { ...S.muted, color: T.text, padding: '1px 0' } },
+                          h('span', { style: { color: T.muted, marginRight: 4 } }, '↳'),
+                          `${c?.from ?? '—'} → ${c?.to ?? '—'}`,
+                          c?.reason ? h('span', { style: { color: T.muted, marginLeft: 6 } }, `（${c.reason}）`) : null)))
+                    : null,
+                  en.note ? h('div', { style: { ...S.muted, marginTop: 4, whiteSpace: 'pre-wrap' } }, en.note) : null)
+              : h('div', { style: { ...S.muted, marginTop: 6, fontSize: 11.5 } }, '待模型梳理')),
+          // 布防：仅有 ETF 的事件可布防
+          etfs.length
+            ? h('button', {
+                style: { ...S.btn, ...(armed ? selStyle(true) : {}), whiteSpace: 'nowrap' },
+                disabled: armed || Boolean(arming),
+                title: armed ? '已创建事件临时规则（3 天）' : '按关联 ETF 创建 3 天有效的临时告警规则',
+                onClick: () => onArm(ev),
+              }, armed ? '已布防' : arming ? '布防中…' : '布防')
+            : null))
+    }
+
+    function FeedTab({ notify }) {
+      const [events, setEvents] = React.useState(null) // null = 尚未加载成功
+      const [feedErr, setFeedErr] = React.useState(false)
+      const [unenriched, setUnenriched] = React.useState(0)
+      const [heat, setHeat] = React.useState(null)
+      const [heatErr, setHeatErr] = React.useState(false)
+      const [sector, setSector] = React.useState('') // 板块过滤（'' = 全部）
+      const [filter, setFilter] = React.useState('all')
+      const [kw, setKw] = React.useState('')
+      const [armedIds, setArmedIds] = React.useState([])
+      const [armingId, setArmingId] = React.useState('')
+      const [refreshing, setRefreshing] = React.useState(false)
+
+      // 事件流：每 30s 轮询 feed.latest（不强求 SSE）
+      const loadFeed = React.useCallback(async () => {
+        try {
+          const res = await call('feed.latest', { limit: 50, enrichedOnly: false })
+          const list = Array.isArray(res?.events) ? res.events.filter(Boolean) : []
+          setEvents(list)
+          setUnenriched(Number.isFinite(Number(res?.unenriched)) ? Number(res.unenriched) : list.filter((e) => !e?.enriched).length)
+          setFeedErr(false)
+        } catch { setFeedErr(true) } // 404 / 报错：优雅降级
+      }, [])
+
+      const loadHeat = React.useCallback(async () => {
+        try {
+          const res = await call('etf.heat')
+          setHeat(Array.isArray(res) ? res : res?.heat ?? [])
+          setHeatErr(false)
+        } catch { setHeatErr(true); setHeat([]) }
+      }, [])
+
+      React.useEffect(() => {
+        const tick = () => { loadFeed(); loadHeat() }
+        tick()
+        const timer = setInterval(tick, 30_000)
+        return () => clearInterval(timer)
+      }, [loadFeed, loadHeat])
+
+      const arm = async (ev) => {
+        if (!ev?.id || armingId) return
+        setArmingId(ev.id)
+        try {
+          await call('feed.arm', { id: ev.id })
+          setArmedIds((prev) => (prev.includes(ev.id) ? prev : [...prev, ev.id]))
+          notify({ tone: 'ok', text: '已创建事件临时规则（3 天）' })
+        } catch (e) {
+          notify({ tone: 'err', text: `布防失败：${String(e.message || e)}` })
+        } finally { setArmingId('') }
+      }
+
+      const word = kw.trim().toLowerCase()
+      const list = events ?? []
+      const shown = list.filter((e) => {
+        const etfs = Array.isArray(e?.etfs) ? e.etfs : []
+        if (sector && !etfs.some((x) => x?.sector === sector)) return false
+        if (filter === 'enriched' && !e?.enriched) return false
+        if (filter === 'etf' && !etfs.length) return false
+        if (word && !String(e?.title ?? '').toLowerCase().includes(word)) return false
+        return true
+      })
+
+      return h('div', null,
+        // 1) 板块热度横条 + 未梳理计数
+        h('div', { style: S.card },
+          h('div', { style: { ...S.spread, marginBottom: 6 } },
+            h('span', { style: S.title }, sector ? `板块热度 · 已过滤「${sector}」` : '板块热度'),
+            h('span', { style: { ...S.pill, fontSize: 10.5, color: unenriched ? T.err : T.muted, borderColor: unenriched ? T.err : T.border }, title: '尚未经模型梳理的事件数' }, `未梳理 ${unenriched} 条`)),
+          heatErr
+            ? h('div', { style: S.muted }, `${NOT_READY}：暂无板块热度数据`)
+            : h(SectorHeatBar, { heat: heat ?? [], active: sector, onPick: setSector })),
+
+        // 2) 事件流
+        h('div', { style: S.card },
+          h('div', { style: { ...S.row, flexWrap: 'wrap', marginBottom: 6 } },
+            ...FEED_FILTERS.map(([val, label]) => h('button', {
+              key: val, style: { ...S.btn, ...selStyle(filter === val) }, onClick: () => setFilter(val),
+            }, label)),
+            h('input', {
+              style: { ...S.input, width: 160, maxWidth: 160 }, value: kw, placeholder: '搜索标题',
+              onChange: (e) => setKw(e.target.value),
+            }),
+            h('button', {
+              style: { ...S.btn, borderColor: 'transparent', color: T.muted, marginLeft: 'auto' },
+              disabled: refreshing, title: '每 30 秒自动刷新',
+              onClick: async () => { setRefreshing(true); await Promise.all([loadFeed(), loadHeat()]); setRefreshing(false) },
+            }, refreshing ? '刷新中…' : '↻ 刷新')),
+
+          events === null && feedErr
+            ? h('div', { style: S.muted }, `${NOT_READY}：事件流接口暂不可用，请稍后再试。`)
+            : events === null
+              ? h('div', { style: S.muted }, '加载中…')
+              : shown.length === 0
+                ? h('div', { style: S.muted }, list.length ? '无匹配事件（调整筛选或搜索词试试）。' : `${feedErr ? NOT_READY : '暂无事件'}。`)
+                : h('div', { style: { ...S.muted, marginBottom: 4 } }, `显示 ${shown.length}/${list.length} 条`),
+          shown.length
+            ? h('div', null, ...shown.map((e, i) => h(EventCard, {
+                key: e?.id ?? `e-${i}`, ev: { ...e, armed: armedIds.includes(e?.id) || e?.armed === true },
+                onArm: arm, arming: armingId === e?.id,
+              })))
             : null))
     }
 

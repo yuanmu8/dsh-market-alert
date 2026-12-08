@@ -119,7 +119,8 @@ interface AlertEvent {
 
 - `POST /api/market-alert`：`{ method, payload }` JSON-RPC 风格。
   method ∈ `state | search | watch.add | watch.remove | rule.add | rule.update |
-  rule.delete | rule.backtest | rule.ack | event.clear | webhook.get | webhook.set | market.index`。
+  rule.delete | rule.backtest | rule.ack | event.clear | webhook.get | webhook.set | market.index |
+  feed.latest | feed.arm | etf.roster | etf.flow | etf.heat`（事件驱动路由见 §7）。
 - `GET /api/market-alert/stream`：SSE。事件 `data: {"t":"alert",...}`（告警）、
   `{"t":"quotes", quotes:[...]}`（自选快照广播）、`{"t":"hello",...}`。页面隐藏时面板保持
   该连接，告警不依赖行情标签页可见。
@@ -167,3 +168,79 @@ interface Settings {
   - 回放实现全部在 `lib/backtest.js`：`backtestRule(rule, bars, opts?)` →
     `{ total, unique, nextBars, up, down, alignedWinRate }`；Host 只做校验、取数与转发。
   - 成功返回 `{ ok: true, stats, note: '回测为 every+冷却语义的近似，历史命中率不代表未来' }`。
+
+## 7. 事件驱动（快讯 → ETF → 临时规则）
+
+三个新模块由 Host（`index.js`）装配，页面只经 JSON-RPC 读写：
+
+```ts
+// lib/news.js
+class NewsProvider { constructor(opts?: { logger? }); latest(opts: { limit: number }): Promise<FeedItem[]> }
+// lib/etf.js
+const ETF_ROSTER: { symbol: string; name: string; sector: string; code?: string }[]
+function matchEtfs(text: string): EtfHit[]            // 从快讯标题命中 ETF（symbol/name/别名）
+class EtfFlowProvider { constructor(opts?: { logger? }); flow(symbol: string): Promise<EtfFlow> }
+// lib/store.js（state.feed 段）
+addFeedEvents(list: FeedItem[]): { added: number; fresh: FeedEvent[] }   // 按 id 去重，新→旧裁到 MAX_FEED_EVENTS，推进 state.feed.lastId
+enrichEvent(id: string, patch: { id: string; enriched: Enriched }): FeedEvent|null  // patch.enriched 浅合并进 ev.enriched，其余字段并入事件；id 无 → null
+feedEvent(id: string): FeedEvent|null               // 按 id 查快讯事件
+listEvents(opts?: { limit?: number; enrichedOnly?: boolean }): FeedEvent[]   // 新→旧
+
+interface FeedEvent  { id: string; title: string; at: number; etfs: EtfHit[]; enriched?: Enriched }
+interface Enriched   { sectors?: string[]; chains?: string[]; sentiment?: string; strength?: number; expectationGap?: number|string; note?: string }
+interface EtfFlow    { todayMainNet: number|null; pct: number|null; at?: number }
+```
+
+### 7.1 Host 侧后台任务
+
+| 任务 | 节拍 | 行为 |
+|---|---|---|
+| 快讯轮询 | 60s（`unref`） | `newsProvider.latest({ limit: 30 })` → 每条附 `etfs: matchEtfs(title)` → `store.addFeedEvents`（去重由 store 负责）。**首次启动只记 `lastId`、不灌历史**（避免 300 条噪音）；之后新条目 `logger.info` 记条数。失败只 `warn`。 |
+| 投递目录扫描 | 10s（`unref`） | 见 §7.2。目录不存在直接跳过。 |
+| 过期规则清理 | 与快讯同一定时器 | 删除 `expiresAt < now` 的规则（含其运行态），`logger.info` 记条数。 |
+
+三者启动即各跑一轮，不等第一个 tick。全部 fire-and-forget，任何失败不影响评估循环与 SSE。
+
+### 7.2 投递目录协议
+
+- 目录：`~/.dsh/market-alert/enriched/`（与 `state.json` 同根）。
+- 文件：`*.json`，内容为**单对象或数组**，每项 `{ id, enriched }`，`id` 对应 feed 事件 id，
+  `enriched` 即 §7 的 `Enriched`（`{ sectors, chains, sentiment, strength, expectationGap, note }`）。
+  建议命名 `<事件id>.json` 或 `<时间戳>-<批次>.json`，Host 不依赖文件名，只看内容。
+- 处理：逐条 `store.enrichEvent(id, enriched)`；**文件内全部条目处理成功后改名 `<原名>.done`**
+  （不再扫描，避免重复处理）。部分条目失败（事件不存在 / `enriched` 非法）则整文件保留，下轮重试，
+  已成功的条目重试时是幂等覆盖。
+- 非法 JSON 的文件跳过并 `warn`，不改名（便于投递方排查）。
+
+### 7.3 路由
+
+| method | payload | 返回 | 错误 |
+|---|---|---|---|
+| `feed.latest` | `{ limit?=50, enrichedOnly? }` | `{ events, unenriched }`（`unenriched` = 事件池中未 enrich 总数，不受 limit 影响） | — |
+| `feed.arm` | `{ id }` | `{ rule, reused, groups }` | 404 事件不存在；400 「该事件未关联 ETF」；409 规则上限 |
+| `etf.roster` | `{}` | `{ roster: ETF_ROSTER }` | — |
+| `etf.flow` | `{ symbol }` | `{ symbol, flow }` | 400 缺 symbol；502 拉取失败 |
+| `etf.heat` | `{}` | `{ heat: [{ symbol, name, sector, todayMainNet, pct, mentions, error? }], at }` | 单只失败不影响整体（该行带 `error`，数值为 null） |
+
+- `etf.heat` 对 `ETF_ROSTER` 全量并发拉 `flow`，**并发上限 6**；`mentions` = 近 24h feed 事件命中该 ETF 的条数。
+- `state` 响应新增 `feed: { count, unenriched }`（事件池总数 / 未 enrich 条数）。
+
+### 7.4 临时规则与过期语义
+
+`feed.arm` 为事件 `etfs[0]` 创建一条规则，**与 `rule.add` 走同一套校验/归一化（`buildRule`）**，不绕过：
+
+```ts
+{
+  symbol: normalizeSymbol(etf.symbol)   // 51/58/56 → .SH，15/16 → .SZ（同 datasource A_PREFIX）
+  name: `事件·${ETF 名称}`
+  kind: 'pct_above', threshold: 2, period: '15m'
+  mode: 'every', cooldownMin: 30
+  group: ETF 所在 sector
+  eventId: <事件 id>,                   // 幂等键
+  expiresAt: now + 3d
+}
+```
+
+- 同一事件重复 `arm`：返回已有（未过期的）规则，`reused: true`，不重复创建；已有规则已过期则新建。
+- 规则到期后由后台清理删除；用户在到期前手动删除/停用与普通规则一致。
+- `eventId` / `expiresAt` 只是普通规则字段，`rule.update` 不暴露修改它们；页面可据此渲染「事件规则 / 剩余时长」标记。

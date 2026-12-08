@@ -16,7 +16,7 @@
 
 import { AlertEngine } from './lib/engine.js'
 import { normalizeSymbol } from './lib/datasource.js'
-import { RULE_KINDS, ruleSummary, sma } from './lib/shared.js'
+import { RULE_KINDS, ruleSummary, sma, needsThresholdKind } from './lib/shared.js'
 import { StateStore, DATA_DIR, MAX_RULES } from './lib/store.js'
 import { Notifier } from './lib/webhook.js'
 
@@ -61,10 +61,8 @@ class RpcError extends Error {
   }
 }
 
-/** 价格 / 涨跌幅类条件吃 quote，其余（指标类）吃 bars。 */
-const isQuoteKind = (kind) => kind === 'price_above' || kind === 'price_below' || String(kind).startsWith('pct_')
-/** 需要阈值的条件：价格、涨跌幅、KDJ、RSI、价格穿越 MA（阈值 = MA 的 N）。 */
-const needsThreshold = (kind) => /^(price_|pct_|kdj_|rsi_)/.test(String(kind))
+/** 需要阈值的条件：统一走 shared.js 的 needsThresholdKind（价格/涨跌幅/换手率/量比/KDJ/RSI/价格穿越 MA）。 */
+const needsThreshold = needsThresholdKind
 
 /** 去控制字符 + trim + 截断。 */
 function cleanText(value, max) {
@@ -100,6 +98,14 @@ function toParam(value, label) {
     throw new RpcError(`${label}必须是 ${PARAM_MIN}–${PARAM_MAX} 的整数`)
   }
   return n
+}
+
+/** 最小穿越幅度（可选）：数字且 > 0 才写入；留空 / 0 / 非法 → 不写（不过滤）。 */
+function normalizeMinCross(value, label = '最小穿越幅度') {
+  if (value === undefined || value === null || value === '') return undefined
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) throw new RpcError(`${label}必须是不小于 0 的数字`)
+  return n > 0 ? n : undefined
 }
 
 /**
@@ -344,6 +350,7 @@ export function apply(ctx, config) {
             const main = normalizeCondition({ kind: p.kind, threshold: p.threshold, period }, period, '')
             const extra = normalizeExtra(p.extra, period)
             const params = normalizeParams(p)
+            const minCross = normalizeMinCross(p.minCross)
             if (store.snapshot.rules.length >= MAX_RULES) {
               throw new RpcError(`规则数已达上限 ${MAX_RULES} 条，请先清理失效规则`, 409)
             }
@@ -361,6 +368,7 @@ export function apply(ctx, config) {
               ...params,
               createdAt: Date.now(),
             }
+            if (minCross !== undefined) rule.minCross = minCross
             if (extra.length) {
               rule.logic = assertLogic(p.logic)
               rule.extra = extra
@@ -391,6 +399,10 @@ export function apply(ctx, config) {
             if (p.mode !== undefined) patch.mode = p.mode === 'every' ? 'every' : 'once'
             if (p.cooldownMin !== undefined) patch.cooldownMin = Math.max(1, Math.min(1440, Number(p.cooldownMin) || 5))
             if (p.enabled !== undefined) patch.enabled = Boolean(p.enabled)
+            if (p.minCross !== undefined) {
+              const mc = normalizeMinCross(p.minCross)
+              if (mc !== undefined) patch.minCross = mc
+            }
             Object.assign(patch, normalizeParams(p))
 
             // 改周期而未带 extra：附加条件整体跟随新周期（条件组共用一个周期）
@@ -418,6 +430,9 @@ export function apply(ctx, config) {
               store.mutateState(id, (s) => {
                 s.lastPrice = null
                 s.lastPct = null
+                // 换手率 / 量比的穿越基线同样作废，避免用旧标的的值误判
+                s.lastTurnover = null
+                s.lastVolumeRatio = null
                 s.lastBarT = null
                 s.phase = rule.enabled ? 'ARMED' : 'DISABLED'
               })

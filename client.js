@@ -1226,6 +1226,10 @@ window.__ModuleLoader__.load({
           }
         }
         if (hasRsi && !(Number.isInteger(Number(f.rsiPeriod)) && Number(f.rsiPeriod) >= 2)) { setError('高级：RSI 周期需为 ≥ 2 的整数'); return }
+        const minCrossRaw = String(f.minCross ?? '').trim()
+        if (needsThreshold(f.kind) && minCrossRaw !== '' && !(Number.isFinite(Number(minCrossRaw)) && Number(minCrossRaw) >= 0)) {
+          setError('最小穿越幅度必须是不小于 0 的数字'); return
+        }
         const extra = (f.extra ?? []).map((c) => ({
           kind: c.kind,
           threshold: needsThreshold(c.kind) ? Number(c.threshold) : 0,
@@ -1241,6 +1245,7 @@ window.__ModuleLoader__.load({
         }
         const nm = (f.name ?? '').trim()
         if (nm) payload.name = nm
+        if (needsThreshold(f.kind) && minCrossRaw !== '' && Number(minCrossRaw) > 0) payload.minCross = Number(minCrossRaw)
         if (extra.length) { payload.logic = f.logic; payload.extra = extra }
         if (hasRsi) payload.rsiPeriod = Number(f.rsiPeriod) || 14
         if (hasMa) { payload.maFast = Number(f.maFast) || 5; payload.maSlow = Number(f.maSlow) || 20 }
@@ -1273,6 +1278,15 @@ window.__ModuleLoader__.load({
           needsThreshold(f.kind) ? thresholdInput(f.kind, f.threshold, set('threshold'), 110) : null,
           needsPeriod(f.kind) ? periodSelect(f.period, set('period'), 80) : null,
           h('span', { style: { ...S.pill, fontSize: 10, color: T.muted } }, `${f.logic ?? 'AND'} 逻辑`)),
+        needsThreshold(f.kind)
+          ? h('div', { style: S.row }, label('穿幅'),
+              h('input', {
+                style: { ...S.input, width: 110, maxWidth: 110 }, type: 'number', step: 'any',
+                value: f.minCross ?? '', onChange: set('minCross'), placeholder: '留空 = 不过滤',
+                title: '最小穿越幅度：触发值需超出阈值至少这么多才算有效穿越，单位与阈值一致',
+              }),
+              h('span', { style: { ...S.muted, fontSize: 11 } }, '最小穿越幅度（可选）'))
+          : null,
         ...((f.extra ?? []).map((c, i) => h('div', { key: `extra-${i}`, style: { ...S.row, paddingLeft: 12 } },
           label(`条件 ${i + 2}`),
           kindSelect(c.kind, setExtra(i, 'kind'), 170),
@@ -1325,7 +1339,7 @@ window.__ModuleLoader__.load({
 
     const EMPTY_FORM = {
       symbol: '', name: '', kind: 'price_above', threshold: '', period: '15m', mode: 'once', cooldownMin: 5,
-      logic: 'AND', extra: [], rsiPeriod: 14, maFast: 5, maSlow: 20,
+      logic: 'AND', extra: [], rsiPeriod: 14, maFast: 5, maSlow: 20, minCross: '',
     }
     // 把已有规则转成表单初值（字符串化以便受控输入）
     function formFromRule(rule) {
@@ -1342,6 +1356,7 @@ window.__ModuleLoader__.load({
           period: c?.period || rule.period || '15m',
         })),
         rsiPeriod: rule.rsiPeriod ?? 14, maFast: rule.maFast ?? 5, maSlow: rule.maSlow ?? 20,
+        minCross: rule.minCross != null && rule.minCross !== 0 ? String(rule.minCross) : '',
       }
     }
 
@@ -1498,6 +1513,12 @@ window.__ModuleLoader__.load({
                     h('span', { style: { fontWeight: e.acked ? 400 : 600, color: e.acked ? T.muted : T.text } }, e.summary),
                     !e.acked ? h('span', { style: { ...S.pill, marginLeft: 8, fontSize: 10, color: T.err, borderColor: T.err } }, '未确认') : null),
                   h('div', { style: { ...S.muted, marginTop: 2 } }, e.detail),
+                  // 共振信息（engine 并行开发，字段可能不存在）：trendUp 与趋势一致用 ok 色系，否则 err
+                  e.resonance && typeof e.resonance.text === 'string' && e.resonance.text
+                    ? h('div', {
+                        style: { ...S.muted, marginTop: 2, fontSize: 11, color: e.resonance.trendUp ? T.ok : T.err },
+                      }, e.resonance.text)
+                    : null,
                   h('div', { style: { ...S.muted, marginTop: 2, fontSize: 11 } }, new Date(e.at).toLocaleString())),
                 e.acked ? null : h('button', { style: S.btnBrand, disabled: Boolean(busy), onClick: () => ackEvent(e) }, '确认')))))
     }

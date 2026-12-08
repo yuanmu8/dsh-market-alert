@@ -1442,7 +1442,10 @@ window.__ModuleLoader__.load({
       const total = stats.total ?? 0
       const unique = stats.unique ?? 0
       const rate = stats.alignedWinRate
-      return `触发 ${total} 次（冷却外 ${unique} 次）· 后 5 根上涨 ${stats.up ?? 0} / 下跌 ${stats.down ?? 0} · ${rate == null || !Number.isFinite(Number(rate)) ? '方向中性' : `方向一致胜率 ${Number(rate).toFixed(1)}%`}`
+      // alignedWinRate 是 0-1 小数，展示为百分比（兼容旧数据已是百分数的情形：>1 直接用）
+      const pct = (r) => { const v = Number(r); return Number.isFinite(v) ? (v > 1 ? v : v * 100).toFixed(0) : null }
+      const ratePct = rate == null || !Number.isFinite(Number(rate)) ? null : pct(rate)
+      return `触发 ${total} 次（冷却外 ${unique} 次）· 后 5 根上涨 ${stats.up ?? 0} / 下跌 ${stats.down ?? 0} · ${ratePct == null ? '方向中性' : `方向一致胜率 ${ratePct}%`}`
     }
 
     function RulesTab({

@@ -27,6 +27,7 @@ import { RULE_KINDS, QUOTE_KINDS, ruleSummary, sma, needsThresholdKind } from '.
 import { backtestRule } from './lib/backtest.js'
 import { StateStore, DATA_DIR, MAX_RULES } from './lib/store.js'
 import { Notifier } from './lib/webhook.js'
+import { Recorder, localDay as localDayOf } from './lib/recorder.js'
 import { NewsProvider } from './lib/news.js'
 import { ETF_ROSTER, matchEtfs, findEtf, EtfFlowProvider } from './lib/etf.js'
 
@@ -40,6 +41,8 @@ const FEED_POLL_MS = 60_000
 const FEED_FETCH_LIMIT = 30
 /** 投递目录扫描间隔。 */
 const ENRICH_SCAN_MS = 10_000
+/** bar 录制间隔（盘中，分钟 bar）。 */
+const BAR_RECORD_MS = 60_000
 /** 外部投递目录（contract §7）：文件为数组或单对象，处理成功后改名 .done。 */
 const ENRICH_DIR = join(homedir(), '.dsh', 'market-alert', 'enriched')
 /** etf.heat 并发上限。 */
@@ -239,12 +242,18 @@ export function apply(ctx, config) {
   const newsProvider = new NewsProvider({ logger })
   const etfFlowProvider = new EtfFlowProvider({ logger })
 
+  // 数据录制器（v0.8.0）：五档快照 / bar / 快讯全文 / 告警+标签 / ETF 资金流 → record/*.jsonl。
+  // 严格旁路：录制失败只 warn，绝不影响引擎与 UI。
+  const recorder = new Recorder({ logger })
+  ctx.effect(() => () => recorder.stop())
+
   // Webhook 推送（task-5）：在 host 侧包装 store.pushEvent（引擎所有新事件唯一入口）。
   // 推送严格 fire-and-forget：配置未启用/URL 为空跳过，失败只 warn，绝不阻塞评估循环与 SSE。
   const notifier = new Notifier({ logger })
   const originalPushEvent = store.pushEvent.bind(store)
   store.pushEvent = (event) => {
     const result = originalPushEvent(event)
+    try { recorder.alert(event, store.snapshot.rules.find((r) => r.id === event?.ruleId)) } catch { /* 录制旁路绝不抛 */ }
     const { webhookUrl = '', webhookEnabled = false } = store.snapshot.settings ?? {}
     if (webhookEnabled && webhookUrl) {
       notifier.send(webhookUrl, {
@@ -259,10 +268,10 @@ export function apply(ctx, config) {
     return result
   }
 
-  // 自选快照广播节拍：有自选时定期向所有面板推 quotes（W-04）
+  // 自选快照广播节拍：有自选时定期向所有面板推 quotes（W-04）；同时喂给录制器（五档盘口去重后落盘）
   const quoteTimer = setInterval(() => {
     const symbols = store.snapshot.watchlist.map((w) => w.symbol)
-    if (symbols.length) engine.snapshotFor(symbols).catch(() => {})
+    if (symbols.length) engine.snapshotFor(symbols).then((qs) => recorder.quotes(qs)).catch(() => {})
   }, refreshMs)
   if (quoteTimer.unref) quoteTimer.unref()
   ctx.effect(() => () => clearInterval(quoteTimer))
@@ -391,6 +400,7 @@ export function apply(ctx, config) {
       const cut = lastFeedId === null ? -1 : list.findIndex((e) => e?.id === lastFeedId)
       const fresh = cut === -1 ? list : list.slice(0, cut)
       if (!fresh.length) return
+      recorder.feed(fresh) // 全文存档（store 只留 300 条，且 title 截 200）
       const enriched = fresh.map((e) => ({ ...e, etfs: matchEtfs(String(e?.title ?? e?.text ?? e?.summary ?? '')) }))
       feedCall('addFeedEvents', 0, enriched)
       lastFeedId = list[0]?.id ?? lastFeedId
@@ -475,6 +485,53 @@ export function apply(ctx, config) {
   if (enrichTimer.unref) enrichTimer.unref()
   ctx.effect(() => () => clearInterval(enrichTimer))
 
+  // ---- bar 录制（v0.8.0）：免费源分钟线只有 ~1970 根回看，落盘是唯一可回补资产 ----
+  const INDEX_SYMBOLS = ['sh000001', 'sz399001', 'sz399006']
+  // 盘中每 60s：自选+指数 的 5m/30m 最近 3 根已收盘 bar
+  const barTimer = setInterval(async () => {
+    const symbols = [...new Set([...store.snapshot.watchlist.map((w) => w.symbol), ...INDEX_SYMBOLS])]
+    for (const sym of symbols.slice(0, 30)) {
+      try {
+        if (!engine.provider.inSession(sym)) continue
+        for (const period of ['5m', '30m']) {
+          const bars = await engine.provider.bars(sym, period, 3, { keepForming: false })
+          if (Array.isArray(bars) && bars.length) recorder.bars(bars.map((b) => ({ ...b, symbol: sym })), period)
+        }
+      } catch { /* 单只失败跳过 */ }
+    }
+  }, BAR_RECORD_MS)
+  if (barTimer.unref) barTimer.unref()
+  ctx.effect(() => () => clearInterval(barTimer))
+  // 每日收盘后一次：自选+ETF 名册+指数 的日线最近 3 根（15:10 后首个 tick 触发，按日去重）
+  let dailyRecordedDay = null
+  const dailyBarTimer = setInterval(async () => {
+    const now = Date.now()
+    const day = localDayOf(now)
+    if (dailyRecordedDay === day) return
+    const bjMin = (now / 60_000 + 480) % 1440 // 北京时间分钟数
+    if (bjMin < 15 * 60 + 10) return
+    dailyRecordedDay = day
+    const symbols = [
+      ...new Set([...store.snapshot.watchlist.map((w) => w.symbol),
+        ...ETF_ROSTER.map((e) => e.symbol), ...INDEX_SYMBOLS]),
+    ]
+    for (const sym of symbols.slice(0, 60)) {
+      try {
+        const bars = await engine.provider.bars(sym, '1d', 3, { keepForming: false })
+        if (Array.isArray(bars) && bars.length) recorder.bars(bars.map((b) => ({ ...b, symbol: sym })), '1d')
+      } catch { /* 单只失败跳过 */ }
+    }
+    logger.info('[market-alert] recorder: daily 1d bars archived')
+  }, 10 * 60_000)
+  if (dailyBarTimer.unref) dailyBarTimer.unref()
+  ctx.effect(() => () => clearInterval(dailyBarTimer))
+  // 告警标签回填：每 30 分钟一轮，触发时刻 fwd 5/10/20 收益 + MAE/MFE
+  const labelTimer = setInterval(() => {
+    recorder.backfillLabels((sym, period, count) => engine.provider.bars(sym, period, count, { keepForming: false })).catch(() => {})
+  }, 30 * 60_000)
+  if (labelTimer.unref) labelTimer.unref()
+  ctx.effect(() => () => clearInterval(labelTimer))
+
   // 启动即跑一轮：投递目录 / 过期规则清理不等到第一个 tick
   scanEnriched()
   purgeExpiredRules()
@@ -519,6 +576,7 @@ export function apply(ctx, config) {
         if (!symbol) { rows[index] = base; continue }
         try {
           const flow = await etfFlowProvider.flow(symbol)
+          try { recorder.etfFlow([flow]) } catch { /* 录制旁路 */ }
           rows[index] = {
             ...base,
             todayMainNet: flow?.todayMainNet ?? null,
@@ -926,6 +984,10 @@ export function apply(ctx, config) {
           if (method === 'etf.heat') {
             const heat = await etfHeatCached()
             return send({ ok: true, heat, at: Date.now() })
+          }
+
+          if (method === 'recorder.status') {
+            return send({ ok: true, status: recorder.status() })
           }
 
           return send({ ok: false, error: `unknown method: ${method}` }, 404)

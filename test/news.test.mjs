@@ -77,6 +77,7 @@ test('parseSinaFeed：字段映射、去 html、tags、entities、过滤脏数�
     time: '2026-12-08 22:41:39',
     timeMs: Date.parse('2026-12-08T22:41:39'),
     title: '美国财长贝森特：伊朗没有在途石油。',
+    text: '美国财长贝森特：伊朗没有在途石油。',
     tags: ['焦点', '国际'],
     entities: [
       { key: '伊朗', symbol: 'fx_shsusdirr', market: 'foreign' },

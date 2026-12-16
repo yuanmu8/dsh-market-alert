@@ -30,6 +30,7 @@ import { Notifier } from './lib/webhook.js'
 import { Recorder, localDay as localDayOf } from './lib/recorder.js'
 import { NewsProvider } from './lib/news.js'
 import { ETF_ROSTER, matchEtfs, findEtf, EtfFlowProvider } from './lib/etf.js'
+import { builtinFactorDefs, validateExpression, evaluateExpression, computeEffectiveness, ADAPTIVE_HORIZON, FUNCTION_REGISTRY, CAT_ZH } from './lib/factors.js'
 
 export const name = 'market-alert'
 
@@ -237,6 +238,11 @@ export function apply(ctx, config) {
   const engine = new AlertEngine({ store, logger, intervalMs })
   engine.start()
   ctx.effect(() => () => engine.stop())
+
+  // 因子库：幂等播种内置因子（81 个），结果缓存避免面板轮询反复计算
+  const seededFactors = store.seedFactors(builtinFactorDefs())
+  if (seededFactors) logger.info(`[market-alert] factor library seeded ${seededFactors} builtin factors`)
+  const factorValuesCache = { at: 0, key: '', value: null }
 
   // 事件驱动数据源（contract §7）：快讯 + ETF 资金流；构造位置跟随 engine/provider
   const newsProvider = new NewsProvider({ logger })
@@ -505,23 +511,28 @@ export function apply(ctx, config) {
   // 每日收盘后一次：自选+ETF 名册+指数 的日线最近 3 根（15:10 后首个 tick 触发，按日去重）
   let dailyRecordedDay = null
   const dailyBarTimer = setInterval(async () => {
-    const now = Date.now()
-    const day = localDayOf(now)
-    if (dailyRecordedDay === day) return
-    const bjMin = (now / 60_000 + 480) % 1440 // 北京时间分钟数
-    if (bjMin < 15 * 60 + 10) return
-    dailyRecordedDay = day
-    const symbols = [
-      ...new Set([...store.snapshot.watchlist.map((w) => w.symbol),
-        ...ETF_ROSTER.map((e) => e.symbol), ...INDEX_SYMBOLS]),
-    ]
-    for (const sym of symbols.slice(0, 60)) {
-      try {
-        const bars = await engine.provider.bars(sym, '1d', 3, { keepForming: false })
-        if (Array.isArray(bars) && bars.length) recorder.bars(bars.map((b) => ({ ...b, symbol: sym })), '1d')
-      } catch { /* 单只失败跳过 */ }
+    try {
+      const now = Date.now()
+      const day = localDayOf(now)
+      if (dailyRecordedDay === day) return
+      const bjMin = (now / 60_000 + 480) % 1440 // 北京时间分钟数
+      if (bjMin < 15 * 60 + 10) return
+      dailyRecordedDay = day
+      const symbols = [
+        ...new Set([...store.snapshot.watchlist.map((w) => w.symbol),
+          ...ETF_ROSTER.map((e) => e.symbol), ...INDEX_SYMBOLS]),
+      ]
+      for (const sym of symbols.slice(0, 60)) {
+        try {
+          const bars = await engine.provider.bars(sym, '1d', 3, { keepForming: false })
+          if (Array.isArray(bars) && bars.length) recorder.bars(bars.map((b) => ({ ...b, symbol: sym })), '1d')
+        } catch { /* 单只失败跳过 */ }
+      }
+      logger.info('[market-alert] recorder: daily 1d bars archived')
+    } catch (error) {
+      // 录制永不影响主流程（recorder 设计约束）；绝不向定时器外抛
+      logger.warn?.(`[market-alert] recorder daily tick failed: ${error?.message ?? error}`)
     }
-    logger.info('[market-alert] recorder: daily 1d bars archived')
   }, 10 * 60_000)
   if (dailyBarTimer.unref) dailyBarTimer.unref()
   ctx.effect(() => () => clearInterval(dailyBarTimer))
@@ -927,6 +938,106 @@ export function apply(ctx, config) {
             }
             trendCache.set(symbols, { at: nowMs, value: out })
             return send({ ok: true, trend: out })
+          }
+
+          // ---- 因子库 ---------------------------------------------------------
+
+          // payload {} → { factors: FactorDef[] }
+          if (method === 'factor.list') {
+            return send({ ok: true, factors: store.snapshot.factors })
+          }
+
+          // payload {} → { categories: {cat: {label_zh, functions:[...]}} }
+          if (method === 'factor.functions') {
+            const categories = {}
+            for (const f of FUNCTION_REGISTRY) {
+              if (!categories[f.cat]) categories[f.cat] = { label_zh: CAT_ZH[f.cat] ?? f.cat, functions: [] }
+              categories[f.cat].functions.push({ name: f.name, signature: f.sig, description: f.desc, example: f.example })
+            }
+            return send({ ok: true, categories })
+          }
+
+          // payload { expression } → { ok, error }
+          if (method === 'factor.validate') {
+            return send({ ok: true, ...validateExpression(String(p.expression ?? '')) })
+          }
+
+          // payload { name, expression, description?, category? } → { factor }
+          if (method === 'factor.add') {
+            const name = String(p.name ?? '').trim().toUpperCase()
+            if (!/^[A-Z][A-Z0-9_]{1,31}$/.test(name)) {
+              return send({ ok: false, error: '因子名需为 2-32 位大写字母/数字/下划线，字母开头' }, 400)
+            }
+            const expression = String(p.expression ?? '').trim()
+            const check = validateExpression(expression)
+            if (!check.ok) return send({ ok: false, error: `表达式无效：${check.error}` }, 400)
+            const factor = store.addFactor({
+              name,
+              expression,
+              description: String(p.description ?? '').trim().slice(0, 120) || '自定义因子',
+              category: ['momentum', 'trend', 'volatility', 'volume', 'statistical', 'composite'].includes(p.category) ? p.category : 'composite',
+              range: '',
+              source: 'user',
+            })
+            return send({ ok: true, factor })
+          }
+
+          // payload { id } → {}
+          if (method === 'factor.delete') {
+            store.deleteFactor(String(p.id ?? ''))
+            return send({ ok: true })
+          }
+
+          // payload { id, active } → {}
+          if (method === 'factor.setActive') {
+            store.setFactorActive(String(p.id ?? ''), Boolean(p.active))
+            return send({ ok: true })
+          }
+
+          // payload { symbol, period? } → { values: {name: {last, series, factor}} }
+          if (method === 'factor.values') {
+            const symbol = String(p.symbol ?? '').trim()
+            const period = String(p.period ?? '15m')
+            if (!normalizeSymbol(symbol)) return send({ ok: false, error: `无法识别的标的：${symbol}` }, 400)
+            const cacheKey = `${symbol}|${period}`
+            if (factorValuesCache.key === cacheKey && Date.now() - factorValuesCache.at < 60_000) {
+              return send({ ok: true, ...factorValuesCache.value })
+            }
+            const bars = await engine.provider.bars(symbol, period, 300)
+            const fields = {
+              open: bars.map((b) => b.o),
+              high: bars.map((b) => b.h),
+              low: bars.map((b) => b.l),
+              close: bars.map((b) => b.c),
+              volume: bars.map((b) => b.v ?? 0),
+            }
+            const values = {}
+            const horizon = ADAPTIVE_HORIZON[period] ?? 5
+            const close = bars.map((b) => b.c)
+            for (const factor of store.snapshot.factors) {
+              if (!factor.active) continue
+              try {
+                const series = evaluateExpression(factor.expression, bars)
+                const last = series[series.length - 1]
+                const eff = computeEffectiveness(series, close, horizon)
+                values[factor.name] = {
+                  last: Number.isFinite(last) ? last : null,
+                  series: series.slice(-60).map((v) => (Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : null)),
+                  eff,
+                  category: factor.category,
+                  description: factor.description,
+                  source: factor.source,
+                  factorId: factor.id,
+                }
+              } catch (error) {
+                values[factor.name] = { last: null, series: [], error: String(error.message ?? error), category: factor.category, source: factor.source, factorId: factor.id }
+              }
+            }
+            const payload = { values, barCount: bars.length, lastBarT: bars[bars.length - 1]?.t ?? null, horizon }
+            factorValuesCache.at = Date.now()
+            factorValuesCache.key = cacheKey
+            factorValuesCache.value = payload
+            return send({ ok: true, ...payload })
           }
 
           if (method === 'bars') {

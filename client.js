@@ -13,6 +13,42 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const h = React.createElement
 
+    // 全局错误横幅：任何未捕获异常直接显示在页面顶部，避免「无声空白」无法诊断。
+    // 同类错误只报第一条；面板正常渲染时横幅自动隐藏。
+    if (!window.__marketAlertErrTrap) {
+      window.__marketAlertErrTrap = true
+      const showErr = (label, text) => {
+        try {
+          let bar = document.getElementById('market-alert-err-banner')
+          if (!bar) {
+            bar = document.createElement('div')
+            bar.id = 'market-alert-err-banner'
+            bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:#d1242f;color:#fff;font:12px/1.5 monospace;padding:6px 12px;max-height:40vh;overflow:auto;white-space:pre-wrap'
+            document.body?.appendChild(bar)
+          }
+          const prev = bar.dataset.last ?? ''
+          if (prev !== text) {
+            bar.dataset.last = text
+            bar.textContent = `[market-alert ${label}] ${text}\n（本条为行情告警插件错误横幅；问题解决后自动消失）`
+          }
+        } catch { /* 诊断旁路绝不抛 */ }
+      }
+      const hideErr = () => {
+        try { document.getElementById('market-alert-err-banner')?.remove() } catch { }
+      }
+      window.addEventListener('error', (ev) => {
+        if (ev?.filename && !/client\.js|market-alert/i.test(String(ev.filename))) return
+        showErr('js-error', `${ev?.message ?? 'unknown'} @ ${String(ev?.filename ?? '?').split('/').pop()}:${ev?.lineno ?? '?'}`)
+      })
+      window.addEventListener('unhandledrejection', (ev) => {
+        const reason = ev?.reason
+        const text = String(reason?.message ?? reason ?? 'unknown rejection')
+        if (!/market-alert|factor/i.test(text)) return
+        showErr('unhandled-rejection', text)
+      })
+      window.__marketAlertErrHide = hideErr
+    }
+
     const ROUTE = '/api/market-alert'
     const STREAM = '/api/market-alert/stream'
 
@@ -484,6 +520,7 @@ window.__ModuleLoader__.load({
           h('button', { style: S.tab(tab === 'watch'), onClick: () => setTab('watch') }, `自选 ${watchlist.length}`),
           h('button', { style: S.tab(tab === 'chart'), onClick: () => setTab('chart') }, 'K 线'),
           h('button', { style: S.tab(tab === 'feed'), onClick: () => setTab('feed') }, '事件'),
+          h('button', { style: S.tab(tab === 'factors'), onClick: () => setTab('factors') }, '因子库'),
           h('button', { style: S.tab(tab === 'rules'), onClick: () => setTab('rules') }, `告警规则 ${rules.length}`),
           h('button', { style: S.tab(tab === 'events'), onClick: () => setTab('events') }, `告警记录 ${unacked ? `(${unacked} 未确认)` : ''}`)),
 
@@ -500,6 +537,8 @@ window.__ModuleLoader__.load({
         }) : null,
 
         tab === 'feed' ? h(FeedTab, { notify: setNotice }) : null,
+
+        tab === 'factors' ? h(FactorsTab, { watchlist, notify: setNotice }) : null,
 
         tab === 'rules' ? h(RulesTab, {
           rules, data, watchlist, form, setForm, editing, setEditing, openEdit, busy,
@@ -1453,6 +1492,334 @@ window.__ModuleLoader__.load({
       return `触发 ${total} 次（冷却外 ${unique} 次）· 后 5 根上涨 ${stats.up ?? 0} / 下跌 ${stats.down ?? 0} · ${ratePct == null ? '方向中性' : `方向一致胜率 ${ratePct}%`}`
     }
 
+    // ---- 因子库 -----------------------------------------------------------
+
+    const FACTOR_PERIODS = ['5m', '15m', '30m', '60m', '1d', '1w', '1M']
+    const FACTOR_CAT_ORDER = ['trend', 'momentum', 'volatility', 'volume', 'statistical', 'composite']
+    const FACTOR_CAT_ZH = { trend: '趋势', momentum: '动量', volatility: '波动率', volume: '成交量', statistical: '统计', composite: '复合' }
+
+    /** 迷你走势：60 点 sparkline，红涨绿跌中轴/零轴自适应 */
+    function FactorSpark({ series }) {
+      const ref = React.useRef(null)
+      React.useEffect(() => {
+        const canvas = ref.current
+        if (!canvas) return
+        const dpr = window.devicePixelRatio || 1
+        const w = 90
+        const hgt = 22
+        canvas.width = Math.round(w * dpr)
+        canvas.height = Math.round(hgt * dpr)
+        const g = canvas.getContext('2d')
+        g.setTransform(dpr, 0, 0, dpr, 0, 0)
+        g.clearRect(0, 0, w, hgt)
+        const pts = (series ?? []).filter((v) => v !== null)
+        if (pts.length < 2) return
+        let hi = Math.max(...pts)
+        let lo = Math.min(...pts)
+        if (hi === lo) { hi += 1; lo -= 1 }
+        const pad = (hi - lo) * 0.1
+        hi += pad; lo -= pad
+        const offset = (series ?? []).length - pts.length
+        g.strokeStyle = pts[pts.length - 1] >= pts[0] ? '#e53935' : '#2ea44f'
+        g.lineWidth = 1
+        g.beginPath()
+        let started = false
+        for (let i = 0; i < (series ?? []).length; i += 1) {
+          const v = (series ?? [])[i]
+          if (v === null || v === undefined) { started = false; continue }
+          const x = ((i + offset) / (series.length - 1)) * (w - 2) + 1
+          const y = hgt - 2 - ((v - lo) / (hi - lo)) * (hgt - 4)
+          if (!started) { g.moveTo(x, y); started = true } else g.lineTo(x, y)
+        }
+        g.stroke()
+      }, [series])
+      return h('canvas', { ref, style: { width: 90, height: 22, flexShrink: 0 } })
+    }
+
+    function FactorsTab({ watchlist, notify }) {
+      const [symbol, setSymbol] = React.useState(watchlist[0]?.symbol ?? '')
+      const [period, setPeriod] = React.useState('15m')
+      const [factors, setFactors] = React.useState([]) // 因子定义列表
+      const [values, setValues] = React.useState({}) // name → {last, series, ...}
+      const [funcs, setFuncs] = React.useState(null) // 函数手册（懒加载）
+      const [manualOpen, setManualOpen] = React.useState(false)
+      const [loading, setLoading] = React.useState(false)
+      const [form, setForm] = React.useState(null) // {name, expression, description, category}
+      const [checkMsg, setCheckMsg] = React.useState(null) // {ok, text}
+      const [effOpen, setEffOpen] = React.useState(true) // 有效性列组开关
+
+      const loadValues = React.useCallback(async () => {
+        if (!symbol) return
+        setLoading(true)
+        try {
+          const res = await call('factor.values', { symbol, period })
+          setValues(res.values ?? {})
+        } catch (e) { notify?.({ tone: 'err', text: `因子值加载失败：${e.message ?? e}` }) }
+        finally { setLoading(false) }
+      }, [symbol, period])
+
+      const loadFactors = React.useCallback(async () => {
+        try {
+          const res = await call('factor.list', {})
+          setFactors(res.factors ?? [])
+        } catch (e) { notify?.({ tone: 'err', text: `因子列表加载失败：${e.message ?? e}` }) }
+      }, [])
+
+      React.useEffect(() => { loadFactors() }, [loadFactors])
+      React.useEffect(() => { loadValues() }, [loadValues])
+      React.useEffect(() => {
+        const timer = setInterval(loadValues, 60_000)
+        return () => clearInterval(timer)
+      }, [loadValues])
+
+      const openManual = async () => {
+        const next = !manualOpen
+        setManualOpen(next)
+        if (next && !funcs) {
+          try {
+            const res = await call('factor.functions', {})
+            setFuncs(res.categories ?? {})
+          } catch { /* 手册加载失败静默 */ }
+        }
+      }
+
+      const validateExpr = async () => {
+        if (!form) return
+        setCheckMsg(null)
+        try {
+          const res = await call('factor.validate', { expression: form.expression })
+          setCheckMsg(res.ok ? { ok: true, text: '表达式校验通过' } : { ok: false, text: res.error })
+        } catch (e) { setCheckMsg({ ok: false, text: String(e.message ?? e) }) }
+      }
+
+      const addFactor = async () => {
+        if (!form) return
+        setCheckMsg(null)
+        try {
+          await call('factor.add', form)
+          notify?.({ tone: 'ok', text: `因子已创建：${form.name}` })
+          setForm(null)
+          await loadFactors()
+          await loadValues()
+        } catch (e) { setCheckMsg({ ok: false, text: String(e.message ?? e) }) }
+      }
+
+      const toggleFactor = async (f) => {
+        try {
+          await call('factor.setActive', { id: f.id, active: !f.active })
+          await loadFactors()
+          await loadValues()
+        } catch (e) { notify?.({ tone: 'err', text: String(e.message ?? e) }) }
+      }
+
+      const deleteFactor = async (f) => {
+        if (!window.confirm(`删除自定义因子 ${f.name}？`)) return
+        try {
+          await call('factor.delete', { id: f.id })
+          notify?.({ tone: 'ok', text: `已删除：${f.name}` })
+          await loadFactors()
+          await loadValues()
+        } catch (e) { notify?.({ tone: 'err', text: String(e.message ?? e) }) }
+      }
+
+      const knownSymbols = [...new Set([...watchlist.map((w) => w.symbol), symbol].filter(Boolean))]
+      const activeFactors = factors.filter((f) => f.active)
+      const grouped = React.useMemo(() => {
+        const groups = new Map()
+        for (const cat of FACTOR_CAT_ORDER) groups.set(cat, [])
+        for (const f of activeFactors) {
+          if (!groups.has(f.category)) groups.set(f.category, [])
+          groups.get(f.category).push(f)
+        }
+        return [...groups.entries()].filter(([, list]) => list.length)
+      }, [activeFactors])
+      const userFactors = factors.filter((f) => f.source === 'user')
+      const inactiveFactors = factors.filter((f) => !f.active)
+      const effCols = effOpen ? [['IC', 76], ['ICIR', 66], ['胜率', 66], ['IC 趋势', 104]] : []
+      const colCount = 6 + effCols.length
+      const horizonHint = 'IC=因子值与未来收益的滚动 Spearman 秩相关（窗口 120 采样点）；ICIR=IC÷IC标准差；胜率=IC>0 占比；IC 趋势为近 40 个采样点；衰减悬停 IC 列可见；前瞻窗口按周期自适应（5m→12根、15m→8根、60m→5根、日→5根）'
+
+      const fmtVal = (v) => {
+        if (v === null || v === undefined || !Number.isFinite(v)) return '—'
+        const abs = Math.abs(v)
+        if (abs !== 0 && (abs >= 1e6 || abs < 1e-4)) return v.toExponential(2)
+        return String(Math.round(v * 1e4) / 1e4)
+      }
+
+      return h('div', null,
+        // 控制行
+        h('div', { style: S.card },
+          h('div', { style: { ...S.row, flexWrap: 'wrap' } },
+            h('select', {
+              style: { ...S.input, appearance: 'auto', maxWidth: 220 },
+              value: symbol,
+              onChange: (e) => setSymbol(e.target.value),
+            },
+              ...knownSymbols.map((sym) => {
+                const w = watchlist.find((x) => x.symbol === sym)
+                return h('option', { key: sym, value: sym }, `${w ? w.name : sym}（${sym}）`)
+              })),
+            ...FACTOR_PERIODS.map((p) => h('button', {
+              key: p,
+              style: { ...S.btn, ...(period === p ? { borderColor: T.brand, color: T.brand } : {}) },
+              onClick: () => setPeriod(p),
+            }, p)),
+            h('button', { style: S.btn, onClick: loadValues, disabled: loading }, loading ? '计算中…' : '刷新'),
+            h('span', { style: { marginLeft: 'auto', ...S.muted, fontSize: 11 } },
+              `${activeFactors.length} 个因子 · 300 根已收盘 bar · 60s 缓存`)),
+          h('div', { style: { ...S.row, flexWrap: 'wrap', marginTop: 6 } },
+            h('button', { style: S.btnBrand, onClick: () => setForm(form ? null : { name: '', expression: '', description: '', category: 'composite' }) },
+              form ? '收起新建因子' : '新建因子'),
+            h('button', { style: { ...S.btn, ...selStyle(manualOpen) }, onClick: openManual }, '函数手册 ▾'),
+            h('button', {
+              style: { ...S.btn, ...selStyle(effOpen), marginLeft: 'auto' },
+              title: 'IC=因子值与未来收益的滚动秩相关；ICIR=IC÷IC标准差；胜率=IC>0 占比；前瞻窗口按周期自适应',
+              onClick: () => setEffOpen((v) => !v),
+            }, `有效性 ${effOpen ? '开' : '关'}`))),
+
+        // 新建因子表单
+        form ? h('div', { style: { ...S.card } },
+          h('div', { style: S.row },
+            h('label', { style: { ...S.muted, minWidth: 52 } }, '名称'),
+            h('input', { style: { ...S.input, maxWidth: 240 }, value: form.name, placeholder: 'MY_FACTOR（大写字母/数字/下划线）', onChange: (e) => setForm({ ...form, name: e.target.value }) }),
+            h('label', { style: { ...S.muted, minWidth: 52, marginLeft: 10 } }, '分类'),
+            h('select', { style: { ...S.input, appearance: 'auto', maxWidth: 120 }, value: form.category, onChange: (e) => setForm({ ...form, category: e.target.value }) },
+              ...FACTOR_CAT_ORDER.map((c) => h('option', { key: c, value: c }, FACTOR_CAT_ZH[c])))),
+          h('div', { style: S.row, alignItems: 'flex-start' },
+            h('label', { style: { ...S.muted, minWidth: 52, paddingTop: 6 } }, '表达式'),
+            h('textarea', {
+              style: { ...S.input, fontFamily: 'ui-monospace, Menlo, monospace', minHeight: 52, resize: 'vertical' },
+              value: form.expression, placeholder: '如 EMA(close,7)/EMA(close,21)-1 或 TS_CORR(close,volume,20)',
+              onChange: (e) => setForm({ ...form, expression: e.target.value }),
+            })),
+          h('div', { style: S.row },
+            h('label', { style: { ...S.muted, minWidth: 52 } }, '说明'),
+            h('input', { style: S.input, value: form.description, placeholder: '一句话描述（可选）', onChange: (e) => setForm({ ...form, description: e.target.value }) })),
+          h('div', { style: { ...S.row, justifyContent: 'flex-end', marginTop: 4 } },
+            h('button', { style: S.btn, onClick: validateExpr }, '校验表达式'),
+            h('button', { style: S.btnBrand, onClick: addFactor }, '创建')),
+          checkMsg ? h('div', { style: { ...S.muted, marginTop: 4, color: checkMsg.ok ? T.ok : T.err } }, checkMsg.text) : null,
+          h('div', { style: { ...S.muted, marginTop: 4, fontSize: 11 } },
+            '可用字段：open / high / low / close / volume；函数见「函数手册」。示例：IF(ROC(close,5) > 0, 1, -1)'),
+          ) : null,
+
+        // 函数手册
+        manualOpen && funcs ? h('div', { style: { ...S.card } },
+          h('div', { style: S.title }, '表达式函数手册'),
+          ...Object.entries(funcs).map(([cat, group]) => h('div', { key: cat, style: { marginBottom: 8 } },
+            h('div', { style: { ...S.muted, fontWeight: 600, marginBottom: 2 } }, group.label_zh),
+            ...group.functions.map((fn) => h('div', { key: fn.name, style: { ...S.row, alignItems: 'baseline' } },
+              h('span', { style: { fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 11.5, minWidth: 230 } }, fn.signature),
+              h('span', { style: S.muted }, fn.description),
+              h('span', { style: { ...S.muted, fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 10.5, marginLeft: 'auto' } }, fn.example))))))
+          : null,
+
+        // 因子值表（正式表格：表头 + 分类分组行）
+        h('div', { style: S.card },
+          h('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: 12 } },
+            // 表头
+            h('thead', null,
+              h('tr', null,
+                ...[
+                  ['因子', 150, '因子名称。内置 81 个（借鉴 Hyper-Alpha 因子库），也可在上方「新建因子」创建自己的因子'],
+                  ['表达式 / 说明', null, '第一行为计算表达式（卡片顶部「函数手册」可查全部可用函数），第二行为因子含义'],
+                  ['近 60 bar 走势', 104, '因子值在最近 60 根已收盘 K 线上的走势迷你图，红线=当前值高于 60 根前，绿线=低于'],
+                  ['当前值', 96, '最新一根已收盘 K 线上的因子取值；随周期切换而变化，60 秒缓存自动刷新'],
+                  ['量纲/来源', 90, '左侧为数值常见范围（如 RSI 0-100），右侧标注该因子是内置还是自定义'],
+                  ['操作', 84, '仅自定义因子可操作：停用（保留定义不参与计算）/ 删除'],
+                  ...(effOpen ? [
+                    ['IC', 76, horizonHint],
+                    ['ICIR', 66, 'IC 信息比率 = IC 均值 ÷ IC 标准差，衡量因子稳定性；|ICIR|≥0.5 显示为绿色，表示因子信号稳定可用'],
+                    ['胜率', 66, '滚动窗口内 IC > 0 的采样点占比。注意：IC 为负的因子胜率自然偏低，但取反方向使用后同样可能有效'],
+                    ['IC 趋势', 104, '近 40 个采样点的滚动 IC 迷你走势：持续在零轴上方=因子稳定有效；近期跌向零轴=因子正在失效'],
+                  ] : []),
+                ].map(([label, width, help]) => h('th', {
+                  key: label,
+                  title: help,
+                  style: {
+                    textAlign: 'left', padding: '6px 8px', fontSize: 11.5, color: T.muted,
+                    fontWeight: 600, borderBottom: `2px solid ${T.border}`,
+                    background: T.card, position: 'sticky', top: 0,
+                    width: width ?? undefined, whiteSpace: 'nowrap', cursor: 'help',
+                  },
+                }, label)))),
+            h('tbody', null,
+              ...grouped.map(([cat, list]) => [
+                // 分类分组行
+                h('tr', { key: `cat-${cat}` },
+                  h('td', { colSpan: colCount, style: { padding: '5px 8px', fontWeight: 600, fontSize: 12, color: T.brand, background: T.bg, borderBottom: `1px solid ${T.border}` } },
+                    `${FACTOR_CAT_ZH[cat] ?? cat} · ${list.length} 个`)),
+                ...list.map((f) => {
+                  const v = values[f.name]
+                  return h('tr', { key: f.name, style: { borderBottom: `1px solid ${T.border}` } },
+                    h('td', { style: { padding: '5px 8px', whiteSpace: 'nowrap' } },
+                      h('span', { style: { fontWeight: 500, fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12 } }, f.name),
+                      f.source === 'user' ? h('span', { style: { ...S.pill, marginLeft: 6, fontSize: 10, color: T.brand, borderColor: T.brand } }, '自定义') : null),
+                    h('td', { style: { padding: '5px 8px' } },
+                      h('div', { style: { fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 11, color: T.muted } }, f.expression),
+                      h('div', { style: { ...S.muted, fontSize: 11, marginTop: 1 } }, f.description)),
+                    h('td', { style: { padding: '3px 8px' } }, h(FactorSpark, { series: v?.series })),
+                    h('td', {
+                      style: { padding: '5px 8px', fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12.5, textAlign: 'right' },
+                      title: v?.error ?? '',
+                    }, v ? fmtVal(v.last) : '…'),
+                    h('td', { style: { padding: '5px 8px', fontSize: 11, color: T.muted, whiteSpace: 'nowrap' } },
+                      `${f.range || '—'} · ${f.source === 'user' ? '自定义' : '内置'}`),
+                    ...(effOpen ? (() => {
+                      const eff = v?.eff
+                      const fmtN = (x, digits = 3) => (x === null || x === undefined || !Number.isFinite(x) ? '—' : Number(x).toFixed(digits))
+                      const ic = eff && Number.isFinite(eff.ic) ? eff.ic : null
+                      const icAbs = ic !== null ? Math.abs(ic) : null
+                      const icColor = icAbs === null ? T.muted : icAbs >= 0.05 ? '#e53935' : icAbs >= 0.02 ? '#b8860b' : T.muted
+                      const ic1 = eff ? Number(eff.icLag1) : NaN
+                      const ic5 = eff ? Number(eff.icLag5) : NaN
+                      const decay = Number.isFinite(ic1) && Number.isFinite(ic5) && Math.abs(ic1) > 1e-4
+                        ? `衰减 ${Math.max(0, Math.min(100, Math.round((1 - ic5 / ic1) * 100)))}%（IC(1) ${fmtN(ic1, 3)} → IC(5) ${fmtN(ic5, 3)}）`
+                        : '衰减：样本不足'
+                      return [
+                        h('td', { key: 'ic', style: { padding: '5px 8px', fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12, color: icColor, whiteSpace: 'nowrap' }, title: decay },
+                          fmtN(ic, 4)),
+                        h('td', { key: 'icir', style: { padding: '5px 8px', fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12, color: Math.abs(Number(eff?.icir)) >= 0.5 ? '#2ea44f' : T.muted, whiteSpace: 'nowrap' } },
+                          fmtN(eff?.icir)),
+                        h('td', { key: 'wr', style: { padding: '5px 8px', fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12, whiteSpace: 'nowrap' } },
+                          eff && Number.isFinite(Number(eff.winRate)) ? `${Number(eff.winRate).toFixed(1)}%` : '—'),
+                        h('td', { key: 'ictrend', style: { padding: '3px 8px' } },
+                          h(FactorSpark, { series: eff?.icTrend })),
+                      ]
+                    })() : []),
+                    h('td', { style: { padding: '3px 8px', whiteSpace: 'nowrap' } },
+                      f.source === 'user'
+                        ? h('div', { style: { display: 'flex', gap: 4 } },
+                            h('button', { style: S.btn, onClick: () => toggleFactor(f) }, f.active ? '停用' : '启用'),
+                            h('button', { style: { ...S.btn, color: T.err }, onClick: () => deleteFactor(f) }, '删'))
+                        : null))
+                }),
+              ])))),
+
+
+        // 因子管理：自定义因子 + 停用的内置因子
+        h('div', { style: S.card },
+          h('div', { style: S.title }, `因子管理（自定义 ${userFactors.length} · 停用 ${inactiveFactors.length}）`),
+          userFactors.length === 0 && inactiveFactors.length === 0
+            ? h('div', { style: S.muted }, '还没有自定义因子。点「新建因子」，一行表达式即可，例如：TS_CORR(close, volume, 20)。')
+            : null,
+          ...userFactors.map((f) => h('div', { key: f.id, style: { ...S.row, justifyContent: 'space-between', borderTop: `1px solid ${T.border}`, paddingTop: 5 } },
+                h('div', { style: { minWidth: 0 } },
+                  h('span', { style: { fontWeight: 500, fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12 } }, f.name),
+                  h('span', { style: { ...S.pill, marginLeft: 8, fontSize: 10, color: f.active ? T.ok : T.muted } }, f.active ? '启用' : '停用'),
+                  h('div', { style: { ...S.muted, fontSize: 11, fontFamily: 'ui-monospace, Menlo, monospace' } }, f.expression)),
+                h('div', { style: { display: 'flex', gap: 4 } },
+                  h('button', { style: S.btn, onClick: () => toggleFactor(f) }, f.active ? '停用' : '启用'),
+                  h('button', { style: { ...S.btn, color: T.err }, onClick: () => deleteFactor(f) }, '删除')))),
+          ...inactiveFactors.map((f) => h('div', { key: `off-${f.id}`, style: { ...S.row, justifyContent: 'space-between', borderTop: `1px solid ${T.border}`, paddingTop: 5 } },
+                h('div', { style: { minWidth: 0 } },
+                  h('span', { style: { fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12, color: T.muted } }, f.name),
+                  h('span', { style: { ...S.pill, marginLeft: 8, fontSize: 10, color: T.muted } }, '停用'),
+                  h('span', { style: { ...S.muted, marginLeft: 8, fontSize: 11 } }, f.source === 'builtin' ? '内置' : '自定义')),
+                h('button', { style: S.btn, onClick: () => toggleFactor(f) }, '启用'))))
+      )
+    }
+
     function RulesTab({
       rules, data, watchlist, form, setForm, editing, setEditing, openEdit, busy,
       addRule, updateRule, toggleRule, deleteRule, toggleMany, deleteMany, notify,
@@ -1898,6 +2265,23 @@ window.__ModuleLoader__.load({
                 e.acked ? null : h('button', { style: S.btnBrand, disabled: Boolean(busy), onClick: () => ackEvent(e) }, '确认')))))
     }
 
+    /** 渲染错误边界：把子树崩溃显示为红字，而不是白屏（宿主 React 无 Component 时降级跳过） */
+    const PanelBoundary = typeof React.Component === 'function'
+      ? class extends React.Component {
+          constructor(props) { super(props); this.state = { err: null } }
+          static getDerivedStateFromError(err) { return { err } }
+          componentDidCatch(err) { console.error('[market-alert] panel render error:', err) }
+          render() {
+            if (this.state.err) {
+              const e = this.state.err
+              return h('div', { style: { padding: 16, color: '#d1242f', fontFamily: 'monospace', fontSize: 12, whiteSpace: 'pre-wrap', alignSelf: 'stretch' } },
+                `行情告警面板渲染失败：${e.message}\n\n${String(e.stack ?? '').split('\n').slice(0, 8).join('\n')}\n\n（刷新页面可重试；若持续出现请把以上文字发给助手）`)
+            }
+            return this.props.children
+          }
+        }
+      : null
+
     function PanelIcon({ size = 18, active = false }) {
       return h('svg', { viewBox: '0 0 24 24', width: size, height: size, fill: 'none', stroke: active ? 'currentColor' : 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round' },
         h('path', { d: 'M3 17l4-6 4 3 5-8 5 5' }),
@@ -1935,11 +2319,37 @@ window.__ModuleLoader__.load({
     }
 
     return {
+      __test: () => ({ FactorsTab, App }), // 仅供渲染模拟测试使用，Host 不读取
       inject: ['slots'],
       apply(ctx) {
         ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main', key: 'market-alert',
-        }, () => h(App)))
+        }, (...args) => {
+          try {
+            const tree = h(App, ...args)
+            // 渲染成功即清除错误横幅（延迟一帧，等 React 提交 DOM）
+            setTimeout(() => { try { window.__marketAlertErrHide?.() } catch { } }, 50)
+            return h(PanelBoundary, null, tree)
+          } catch (error) {
+            try {
+              window.dispatchEvent(new Event('market-alert:render-error'))
+              const showErr = (text) => {
+                let bar = document.getElementById('market-alert-err-banner')
+                if (!bar) {
+                  bar = document.createElement('div')
+                  bar.id = 'market-alert-err-banner'
+                  bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:#d1242f;color:#fff;font:12px/1.5 monospace;padding:6px 12px;max-height:60vh;overflow:auto;white-space:pre-wrap'
+                  document.body?.appendChild(bar)
+                }
+                bar.textContent = `[market-alert render-error] ${error.message}\n${String(error.stack ?? '').split('\n').slice(0, 6).join('\n')}`
+              }
+              showErr()
+              console.error('[market-alert] render failed:', error)
+              return h('div', { style: { padding: 16, color: '#d1242f', fontFamily: 'monospace', fontSize: 12, whiteSpace: 'pre-wrap' } },
+                `行情告警面板渲染失败：${error.message}\n\n${String(error.stack ?? '').split('\n').slice(0, 6).join('\n')}`)
+            } catch { throw error }
+          }
+        }))
 
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: 'market-alert', order: 70, label: '行情告警',

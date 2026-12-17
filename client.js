@@ -73,6 +73,7 @@ window.__ModuleLoader__.load({
       ['RSI', [['rsi_above', 'RSI 上穿'], ['rsi_below', 'RSI 下穿']]],
       ['BOLL', [['boll_touch_upper', 'BOLL 触及上轨'], ['boll_touch_low', 'BOLL 触及下轨'], ['boll_break_upper', 'BOLL 突破上轨'], ['boll_break_low', 'BOLL 跌破下轨']]],
       ['均线', [['ma_cross_up', 'MA 金叉'], ['ma_cross_down', 'MA 死叉'], ['price_cross_ma_up', '价格上穿 MA'], ['price_cross_ma_down', '价格下穿 MA']]],
+      ['因子', [['factor_above', '因子上穿阈值'], ['factor_below', '因子下穿阈值']]],
     ]
     const KIND_LABEL = Object.fromEntries(KIND_GROUPS.flatMap(([, items]) => items))
     // 不需要周期的：纯报价类条件 + 换手率 / 量比（A 股快照数据，非 K 线指标）；其余都要 K 线周期
@@ -132,6 +133,7 @@ window.__ModuleLoader__.load({
     function condText(cond, owner) {
       const kind = cond?.kind ?? ''
       let text = KIND_LABEL[kind] ?? kind
+      if (kind.startsWith('factor_')) text += ` ${cond.factor ?? '?'}`
       if (kind.startsWith('ma_cross')) text += `(${owner?.maFast ?? 5}/${owner?.maSlow ?? 20})`
       if (kind.startsWith('rsi_')) text += `(${owner?.rsiPeriod ?? 14})`
       if (needsThreshold(kind) && cond.threshold != null && cond.threshold !== 0) text += ` ${cond.threshold}`
@@ -1266,6 +1268,17 @@ window.__ModuleLoader__.load({
       const hasRsi = conds.some((c) => c.kind.startsWith('rsi_'))
       const hasMa = conds.some((c) => c.kind.startsWith('ma_cross') || c.kind.startsWith('price_cross_ma'))
       const hasAsxOnly = conds.some((c) => ASX_ONLY_KINDS.has(c.kind))
+      const isFactorKind = (kind) => kind === 'factor_above' || kind === 'factor_below'
+      const hasFactor = conds.some((c) => isFactorKind(c.kind))
+      const [factorList, setFactorList] = React.useState([])
+      React.useEffect(() => {
+        if (!hasFactor) return
+        let alive = true
+        call('factor.list', {}).then((res) => {
+          if (alive) setFactorList((res?.factors ?? []).filter((x) => x?.active).map((x) => x.name))
+        }).catch(() => { /* 因子列表不可用时留给手填 */ })
+        return () => { alive = false }
+      }, [hasFactor])
 
       const kindSelect = (value, handler, width) => h('select', { style: { ...S.input, appearance: 'auto', width, maxWidth: width }, value, onChange: handler },
         ...KIND_GROUPS.map(([group, items]) => h('optgroup', { key: group, label: group },
@@ -1277,8 +1290,14 @@ window.__ModuleLoader__.load({
             : kind.startsWith('pct_') ? '如 5 表示 5%'
           : kind.startsWith('rsi_') ? '0–100，如 70'
             : MA_THRESHOLD_KINDS.has(kind) ? 'MA 的 N，如 20'
-              : kind.startsWith('kdj_') ? 'J 值，可为负' : '价格阈值',
+          : kind.startsWith('kdj_') ? 'J 值，可为负' : '价格阈值',
       })
+      const factorSelect = (cond, handler, width) => h('select', {
+        style: { ...S.input, appearance: 'auto', width, maxWidth: width }, value: cond.factor ?? '',
+        onChange: handler, title: '在因子库中已定义的因子',
+      },
+        h('option', { value: '' }, '选因子…'),
+        ...factorList.map((name) => h('option', { key: name, value: name }, name)))
       const periodSelect = (value, handler, width) => h('select', { style: { ...S.input, appearance: 'auto', width, maxWidth: width }, value, onChange: handler },
         ...PERIOD_BTNS.map(([val, label]) => h('option', { key: val, value: val }, label)))
 
@@ -1289,6 +1308,7 @@ window.__ModuleLoader__.load({
           const c = conds[i]
           const tag = i === 0 ? '主条件' : `附加条件 ${i}`
           if (needsPeriod(c.kind) && !c.period) { setError(`${tag}：请选择周期`); return }
+          if (isFactorKind(c.kind) && !String(c.factor ?? '').trim()) { setError(`${tag}：请选择因子`); return }
           if (needsThreshold(c.kind)) {
             const raw = String(c.threshold ?? '').trim()
             // 只要求是有限数字；KDJ J 值允许负数，不做正负限制
@@ -1325,11 +1345,13 @@ window.__ModuleLoader__.load({
           // 周期始终上送（Host 会校验取值），非指标类条件下引擎不使用它
           period: c.period || '15m',
           fast: Number(f.maFast), slow: Number(f.maSlow),
+          ...(isFactorKind(c.kind) && String(c.factor ?? '').trim() ? { factor: String(c.factor).trim().toUpperCase() } : {}),
         }))
         const payload = {
           symbol, kind: f.kind,
           threshold: needsThreshold(f.kind) ? Number(f.threshold) : 0,
           period: f.period || '15m',
+          ...(isFactorKind(f.kind) && String(f.factor ?? '').trim() ? { factor: String(f.factor).trim().toUpperCase() } : {}),
           mode: f.mode, cooldownMin: Number(f.cooldownMin) || 5,
         }
         const nm = (f.name ?? '').trim()
@@ -1365,6 +1387,7 @@ window.__ModuleLoader__.load({
             }, op === 'AND' ? '且 AND' : '或 OR')))),
         h('div', { style: S.row }, label('主条件'),
           kindSelect(f.kind, set('kind'), 170),
+          isFactorKind(f.kind) ? factorSelect(f, set('factor'), 150) : null,
           needsThreshold(f.kind) ? thresholdInput(f.kind, f.threshold, set('threshold'), 110) : null,
           needsPeriod(f.kind) ? periodSelect(f.period, set('period'), 80) : null,
           h('span', { style: { ...S.pill, fontSize: 10, color: T.muted } }, `${f.logic ?? 'AND'} 逻辑`)),
@@ -1380,6 +1403,7 @@ window.__ModuleLoader__.load({
         ...((f.extra ?? []).map((c, i) => h('div', { key: `extra-${i}`, style: { ...S.row, paddingLeft: 12 } },
           label(`条件 ${i + 2}`),
           kindSelect(c.kind, setExtra(i, 'kind'), 170),
+          isFactorKind(c.kind) ? factorSelect(c, setExtra(i, 'factor'), 150) : null,
           needsThreshold(c.kind) ? thresholdInput(c.kind, c.threshold, setExtra(i, 'threshold'), 110) : null,
           needsPeriod(c.kind) ? periodSelect(c.period, setExtra(i, 'period'), 80) : null,
           h('button', { style: { ...S.btn, color: T.err }, title: '删除此条件', onClick: () => removeExtra(i) }, '×')))),
@@ -1495,8 +1519,8 @@ window.__ModuleLoader__.load({
     // ---- 因子库 -----------------------------------------------------------
 
     const FACTOR_PERIODS = ['5m', '15m', '30m', '60m', '1d', '1w', '1M']
-    const FACTOR_CAT_ORDER = ['trend', 'momentum', 'volatility', 'volume', 'statistical', 'composite']
-    const FACTOR_CAT_ZH = { trend: '趋势', momentum: '动量', volatility: '波动率', volume: '成交量', statistical: '统计', composite: '复合' }
+    const FACTOR_CAT_ORDER = ['trend', 'momentum', 'volatility', 'volume', 'statistical', 'composite', 'slope']
+    const FACTOR_CAT_ZH = { trend: '趋势', momentum: '动量', volatility: '波动率', volume: '成交量', statistical: '统计', composite: '复合', slope: '斜率' }
 
     /** 迷你走势：60 点 sparkline，红涨绿跌中轴/零轴自适应 */
     function FactorSpark({ series }) {
@@ -1636,7 +1660,37 @@ window.__ModuleLoader__.load({
       const userFactors = factors.filter((f) => f.source === 'user')
       const inactiveFactors = factors.filter((f) => !f.active)
       const effCols = effOpen ? [['IC', 76], ['ICIR', 66], ['胜率', 66], ['IC 趋势', 104]] : []
-      const colCount = 6 + effCols.length
+      const colCount = 7 + effCols.length
+      // 表头排序：null=按分类顺序；{key, dir} 按指定列排序（NaN/缺失值沉底）
+      const [sort, setSort] = React.useState(null)
+      const SORT_ACCESSORS = {
+        name: (f) => f.name,
+        cat: (f) => FACTOR_CAT_ZH[f.category] ?? f.category ?? '',
+        last: (f) => values[f.name]?.last,
+        ic: (f) => values[f.name]?.eff?.ic,
+        icir: (f) => values[f.name]?.eff?.icir,
+        win: (f) => values[f.name]?.eff?.winRate,
+      }
+      const SORT_DEFAULT_DIR = { name: 1, cat: 1, last: -1, ic: -1, icir: -1, win: -1 } // 数值列默认降序（强因子在前）
+      const toggleSort = (key) => setSort((prev) => {
+        if (prev?.key !== key) return { key, dir: SORT_DEFAULT_DIR[key] ?? 1 }
+        return prev.dir === 1 ? { key, dir: -1 } : null // 升→降→恢复分类顺序
+      })
+      const sortedFactors = React.useMemo(() => {
+        if (!sort) return grouped.flatMap(([, list]) => list)
+        const acc = SORT_ACCESSORS[sort.key]
+        if (!acc) return grouped.flatMap(([, list]) => list)
+        return [...grouped.flatMap(([, list]) => list)].sort((a, b) => {
+          const va = acc(a)
+          const vb = acc(b)
+          const na = typeof va === 'number' && Number.isFinite(va)
+          const nb = typeof vb === 'number' && Number.isFinite(vb)
+          if (!na && !nb) return String(va ?? '').localeCompare(String(vb ?? ''))
+          if (!na) return 1 // 缺失/NaN 沉底
+          if (!nb) return -1
+          return (va - vb) * sort.dir
+        })
+      }, [grouped, sort, values])
       const horizonHint = 'IC=因子值与未来收益的滚动 Spearman 秩相关（窗口 120 采样点）；ICIR=IC÷IC标准差；胜率=IC>0 占比；IC 趋势为近 40 个采样点；衰减悬停 IC 列可见；前瞻窗口按周期自适应（5m→12根、15m→8根、60m→5根、日→5根）'
 
       const fmtVal = (v) => {
@@ -1721,40 +1775,40 @@ window.__ModuleLoader__.load({
             h('thead', null,
               h('tr', null,
                 ...[
-                  ['因子', 150, '因子名称。内置 81 个（借鉴 Hyper-Alpha 因子库），也可在上方「新建因子」创建自己的因子'],
+                  ['因子', 150, '因子名称。内置 81 个（借鉴 Hyper-Alpha 因子库），也可在上方「新建因子」创建自己的因子', 'name'],
+                  ['类型', 64, '因子分类：趋势 / 动量 / 波动率 / 成交量 / 统计 / 复合 / 斜率', 'cat'],
                   ['表达式 / 说明', null, '第一行为计算表达式（卡片顶部「函数手册」可查全部可用函数），第二行为因子含义'],
                   ['近 60 bar 走势', 104, '因子值在最近 60 根已收盘 K 线上的走势迷你图，红线=当前值高于 60 根前，绿线=低于'],
-                  ['当前值', 96, '最新一根已收盘 K 线上的因子取值；随周期切换而变化，60 秒缓存自动刷新'],
+                  ['当前值', 96, '最新一根已收盘 K 线上的因子取值；随周期切换而变化，60 秒缓存自动刷新', 'last'],
                   ['量纲/来源', 90, '左侧为数值常见范围（如 RSI 0-100），右侧标注该因子是内置还是自定义'],
                   ['操作', 84, '仅自定义因子可操作：停用（保留定义不参与计算）/ 删除'],
                   ...(effOpen ? [
-                    ['IC', 76, horizonHint],
-                    ['ICIR', 66, 'IC 信息比率 = IC 均值 ÷ IC 标准差，衡量因子稳定性；|ICIR|≥0.5 显示为绿色，表示因子信号稳定可用'],
-                    ['胜率', 66, '滚动窗口内 IC > 0 的采样点占比。注意：IC 为负的因子胜率自然偏低，但取反方向使用后同样可能有效'],
+                    ['IC', 76, horizonHint, 'ic'],
+                    ['ICIR', 66, 'IC 信息比率 = IC 均值 ÷ IC 标准差，衡量因子稳定性；|ICIR|≥0.5 显示为绿色，表示因子信号稳定可用', 'icir'],
+                    ['胜率', 66, '滚动窗口内 IC > 0 的采样点占比。注意：IC 为负的因子胜率自然偏低，但取反方向使用后同样可能有效', 'win'],
                     ['IC 趋势', 104, '近 40 个采样点的滚动 IC 迷你走势：持续在零轴上方=因子稳定有效；近期跌向零轴=因子正在失效'],
                   ] : []),
-                ].map(([label, width, help]) => h('th', {
+                ].map(([label, width, help, sortKey]) => h('th', {
                   key: label,
                   title: help,
+                  onClick: sortKey ? () => toggleSort(sortKey) : undefined,
                   style: {
                     textAlign: 'left', padding: '6px 8px', fontSize: 11.5, color: T.muted,
                     fontWeight: 600, borderBottom: `2px solid ${T.border}`,
                     background: T.card, position: 'sticky', top: 0,
-                    width: width ?? undefined, whiteSpace: 'nowrap', cursor: 'help',
+                    width: width ?? undefined, whiteSpace: 'nowrap',
+                    cursor: sortKey ? 'pointer' : 'help', userSelect: 'none',
+                    color: sort?.key === sortKey ? T.brand : T.muted,
                   },
-                }, label)))),
+                }, label + (sortKey && sort?.key === sortKey ? (sort.dir === 1 ? ' ▲' : ' ▼') : sortKey ? ' ↕' : ''))))),
             h('tbody', null,
-              ...grouped.map(([cat, list]) => [
-                // 分类分组行
-                h('tr', { key: `cat-${cat}` },
-                  h('td', { colSpan: colCount, style: { padding: '5px 8px', fontWeight: 600, fontSize: 12, color: T.brand, background: T.bg, borderBottom: `1px solid ${T.border}` } },
-                    `${FACTOR_CAT_ZH[cat] ?? cat} · ${list.length} 个`)),
-                ...list.map((f) => {
+              ...sortedFactors.map((f) => {
                   const v = values[f.name]
                   return h('tr', { key: f.name, style: { borderBottom: `1px solid ${T.border}` } },
                     h('td', { style: { padding: '5px 8px', whiteSpace: 'nowrap' } },
                       h('span', { style: { fontWeight: 500, fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12 } }, f.name),
                       f.source === 'user' ? h('span', { style: { ...S.pill, marginLeft: 6, fontSize: 10, color: T.brand, borderColor: T.brand } }, '自定义') : null),
+                    h('td', { style: { padding: '5px 8px', fontSize: 11.5, color: T.muted, whiteSpace: 'nowrap' } }, FACTOR_CAT_ZH[f.category] ?? f.category ?? '—'),
                     h('td', { style: { padding: '5px 8px' } },
                       h('div', { style: { fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 11, color: T.muted } }, f.expression),
                       h('div', { style: { ...S.muted, fontSize: 11, marginTop: 1 } }, f.description)),
@@ -1794,7 +1848,7 @@ window.__ModuleLoader__.load({
                             h('button', { style: { ...S.btn, color: T.err }, onClick: () => deleteFactor(f) }, '删'))
                         : null))
                 }),
-              ])))),
+              ))),
 
 
         // 因子管理：自定义因子 + 停用的内置因子

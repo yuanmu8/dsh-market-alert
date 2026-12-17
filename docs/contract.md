@@ -55,6 +55,7 @@ interface AlertRule {
     | 'pct_above'   | 'pct_below'            // 涨跌幅 ≥ / ≤ threshold（%）
     | 'macd_golden' | 'macd_dead'            // DIF 上穿/下穿 DEA（period 周期）
     | 'macd_top_div' | 'macd_bottom_div'   // MACD 顶/底背离（period 周期；双窗口 2×20 根，近窗极值须在最后 5 根内）
+    | 'factor_above' | 'factor_below'       // 因子值上穿/下穿阈值（factor = 因子库因子名，period 周期；不参与回测）
     | 'kdj_j_above' | 'kdj_j_below'          // J ≥ / ≤ threshold，穿越判定
   threshold: number                // kind 需要数值阈值时使用（MACD 交叉类忽略）
   period: Period                   // 指标类规则的 K 线周期；价格类忽略

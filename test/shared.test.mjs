@@ -177,11 +177,11 @@ const NEW_KIND_CASES = [
   { kind: 'price_cross_ma_down', fields: { threshold: 10 } },
 ]
 
-test('RULE_KINDS 保留原 8 种并新增 14 种，共 22 种且无重复', () => {
+test('RULE_KINDS 保留原 8 种并新增 16 种，共 24 种且无重复', () => {
   const legacy = ['price_above', 'price_below', 'pct_above', 'pct_below', 'macd_golden', 'macd_dead', 'kdj_j_above', 'kdj_j_below']
   for (const k of legacy) assert.ok(RULE_KINDS.includes(k), k)
-  assert.equal(RULE_KINDS.length, 22)
-  assert.equal(new Set(RULE_KINDS).size, 22)
+  assert.equal(RULE_KINDS.length, 24)
+  assert.equal(new Set(RULE_KINDS).size, 24)
   for (const k of NEW_KIND_CASES.map((c) => c.kind)) assert.ok(RULE_KINDS.includes(k), k)
 })
 
@@ -417,9 +417,41 @@ test('规则摘要：新类型中文摘要 + 条件组拼接', () => {
   assert.equal(groupedOr, '沪金 MACD 金叉 · 30m 或 MA(5) 上穿 MA(20) · 60m')
 })
 
-test('INDICATOR_KINDS 覆盖全部 16 种指标类 kind', () => {
-  assert.equal(INDICATOR_KINDS.length, 16)
+test('INDICATOR_KINDS 覆盖全部 18 种指标类 kind', () => {
+  assert.equal(INDICATOR_KINDS.length, 18)
   for (const k of INDICATOR_KINDS) assert.ok(RULE_KINDS.includes(k), k)
+})
+
+test('因子条件：新收盘 bar 上 prev→now 穿越 + 防重放 + 序列缺失兜底', () => {
+  const seq = bars(Array.from({ length: 60 }, (_, i) => 100 + i * 0.1))
+  // MACD_HIST 式序列：先负后正，最后一根从 -1 上穿 0 → factor_above 命中
+  const series = Array.from({ length: 60 }, () => -1)
+  series[58] = -0.5
+  series[59] = 0.5
+  const rule = { kind: 'factor_above', symbol: 'X', period: '15m', factor: 'MACD_HIST', threshold: 0 }
+  const input = { bars: seq, factorSeries: { MACD_HIST: series } }
+  const hit = evaluateRule(rule, freshState(), input)
+  assert.equal(hit.hit, true)
+  assert.match(hit.detail, /因子 MACD_HIST 0\.50 上穿 0/)
+  // 上穿发生在上一根（当前无穿越）→ 不触发
+  const cut = { bars: seq.slice(0, -1), factorSeries: { MACD_HIST: series.slice(0, -1) } }
+  assert.equal(evaluateRule(rule, freshState(), cut).hit, false)
+  // 同 bar 防重放
+  const st = { ...freshState(), lastBarT: seq[seq.length - 1].t }
+  const again = evaluateRule(rule, st, input)
+  assert.equal(again.detail, 'no new bar')
+  // 序列缺失 / 因子名未知
+  assert.equal(evaluateRule(rule, freshState(), { bars: seq }).detail, 'factor series unavailable')
+  // 下穿
+  const down = evaluateRule(
+    { kind: 'factor_below', symbol: 'X', period: '15m', factor: 'OBV', threshold: 0 },
+    freshState(),
+    { bars: seq, factorSeries: { OBV: [1, 1, 0.5, -0.5] } },
+  )
+  assert.equal(down.hit, true)
+  assert.match(down.detail, /因子 OBV -0\.50 下穿 0/)
+  // 摘要
+  assert.match(ruleSummary({ kind: 'factor_above', name: '沪金', symbol: 'AU2606', factor: 'MACD_HIST', threshold: 0, period: '30m' }), /沪金 因子 MACD_HIST 上穿 0 · 30m/)
 })
 
 test('MACD 背离：顶/底背离触发、新鲜度过滤与防重放', () => {

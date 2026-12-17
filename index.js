@@ -148,6 +148,11 @@ function normalizeCondition(raw, basePeriod, label) {
   const period = src.period === undefined || src.period === null || src.period === '' ? basePeriod : String(src.period)
   assertPeriod(period)
   const cond = { kind, period }
+  if (kind === 'factor_above' || kind === 'factor_below') {
+    const factorName = cleanText(src.factor, 64).toUpperCase()
+    if (!factorName) throw new RpcError(`${label}因子条件需填写因子名（在因子库中已定义的）`)
+    cond.factor = factorName
+  }
   if (needsThreshold(kind)) {
     cond.threshold = toThreshold(src.threshold, label)
   } else if (src.threshold !== undefined && src.threshold !== null && Number.isFinite(Number(src.threshold))) {
@@ -310,8 +315,15 @@ export function apply(ctx, config) {
     if (!norm) throw new RpcError(`无法识别的标的：${rawSymbol}`, 400)
     const period = String(p.period ?? DEFAULT_PERIOD)
     assertPeriod(period)
-    const main = normalizeCondition({ kind: p.kind, threshold: p.threshold, period }, period, '')
+    const main = normalizeCondition({ kind: p.kind, threshold: p.threshold, period, factor: p.factor }, period, '')
     const extra = normalizeExtra(p.extra, period)
+    // 因子条件：引用的因子必须在因子库里（内置或自定义均可）
+    for (const cond of [main, ...extra]) {
+      if ((cond.kind === 'factor_above' || cond.kind === 'factor_below')
+        && !store.snapshot.factors.some((fd) => fd.name === cond.factor)) {
+        throw new RpcError(`因子不存在：${cond.factor}（请在因子库中先创建）`)
+      }
+    }
     const params = normalizeParams(p)
     const minCross = normalizeMinCross(p.minCross)
     if (store.snapshot.rules.length >= MAX_RULES) {
@@ -323,6 +335,7 @@ export function apply(ctx, config) {
       name: cleanText(p.name, NAME_MAX) || norm.symbol,
       kind: main.kind,
       threshold: main.threshold ?? null,
+      factor: main.factor ?? null,
       period: main.period,
       mode: p.mode === 'every' ? 'every' : 'once',
       cooldownMin: Math.max(1, Math.min(1440, Number(p.cooldownMin) || 5)),
@@ -743,6 +756,15 @@ export function apply(ctx, config) {
             }
             if (p.name !== undefined) patch.name = cleanText(p.name, NAME_MAX) || patch.symbol || existing.symbol
             if (p.kind !== undefined) { patch.kind = String(p.kind); assertKind(patch.kind) }
+            if (p.factor !== undefined) {
+              const factorName = cleanText(p.factor, 64).toUpperCase()
+              if ((patch.kind ?? existing.kind).startsWith('factor_')) {
+                if (!store.snapshot.factors.some((fd) => fd.name === factorName)) {
+                  throw new RpcError(`因子不存在：${factorName}（请在因子库中先创建）`)
+                }
+                patch.factor = factorName
+              }
+            }
             if (p.period !== undefined) { patch.period = String(p.period); assertPeriod(patch.period) }
             if (p.threshold !== undefined) patch.threshold = toThreshold(p.threshold, '')
             if (p.logic !== undefined) patch.logic = assertLogic(p.logic)
@@ -813,6 +835,9 @@ export function apply(ctx, config) {
             if (!rule) throw new RpcError(`规则不存在：${String(p.id ?? '')}`, 404)
             if (QUOTE_KINDS.includes(rule.kind)) {
               throw new RpcError('快照类规则暂不支持回测', 400)
+            }
+            if (String(rule.kind).startsWith('factor_')) {
+              throw new RpcError('因子类规则暂不支持回测（因子序列需实时评估）', 400)
             }
             const count = Math.max(30, Math.min(2000, Number(p.count) || 600))
             let bars

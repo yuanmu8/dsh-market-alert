@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import {
   ema, macd, kdj, rsi, sma, boll, atr,
   crossedAbove, crossedBelow, goldenCross, deadCross,
+  macdDivergence,
   evaluateRule, evaluateSingle, phaseAfterTrigger, canTransition, ruleSummary,
   PERIODS, RULE_KINDS, INDICATOR_KINDS, MAX_EXTRA_CONDITIONS, DEFAULT_OPTS,
 } from '../lib/shared.js'
@@ -176,11 +177,11 @@ const NEW_KIND_CASES = [
   { kind: 'price_cross_ma_down', fields: { threshold: 10 } },
 ]
 
-test('RULE_KINDS 保留原 8 种并新增 12 种，共 20 种且无重复', () => {
+test('RULE_KINDS 保留原 8 种并新增 14 种，共 22 种且无重复', () => {
   const legacy = ['price_above', 'price_below', 'pct_above', 'pct_below', 'macd_golden', 'macd_dead', 'kdj_j_above', 'kdj_j_below']
   for (const k of legacy) assert.ok(RULE_KINDS.includes(k), k)
-  assert.equal(RULE_KINDS.length, 20)
-  assert.equal(new Set(RULE_KINDS).size, 20)
+  assert.equal(RULE_KINDS.length, 22)
+  assert.equal(new Set(RULE_KINDS).size, 22)
   for (const k of NEW_KIND_CASES.map((c) => c.kind)) assert.ok(RULE_KINDS.includes(k), k)
 })
 
@@ -416,7 +417,52 @@ test('规则摘要：新类型中文摘要 + 条件组拼接', () => {
   assert.equal(groupedOr, '沪金 MACD 金叉 · 30m 或 MA(5) 上穿 MA(20) · 60m')
 })
 
-test('INDICATOR_KINDS 覆盖全部 14 种指标类 kind', () => {
-  assert.equal(INDICATOR_KINDS.length, 14)
+test('INDICATOR_KINDS 覆盖全部 16 种指标类 kind', () => {
+  assert.equal(INDICATOR_KINDS.length, 16)
   for (const k of INDICATOR_KINDS) assert.ok(RULE_KINDS.includes(k), k)
+})
+
+test('MACD 背离：顶/底背离触发、新鲜度过滤与防重放', () => {
+  // 构造 60 根 bar：前窗（第 20–39 根）与近窗（第 40–59 根）各出一个价格极值点，
+  // DIF 手工给定，只在两个极值点参与比较。
+  const n = 60
+  const highs = Array.from({ length: n }, () => 10)
+  const lows = Array.from({ length: n }, () => 10)
+  highs[30] = 20 // 前窗最高
+  highs[57] = 21 // 近窗更高高点（且在新鲜窗口 55–59 内）
+  lows[30] = 5 // 前窗最低
+  lows[57] = 4 // 近窗更低低点
+  const mk = (h, l) => ({ t: `2026-01-01 09:00:${String(h).padStart(2, '0')}`, o: 10, h, l, c: 10, v: 100 })
+  const seq = Array.from({ length: n }, (_, i) => mk(highs[i], lows[i]))
+  const dif = Array.from({ length: n }, () => 0)
+  dif[30] = 1.0
+  dif[57] = 0.5 // 价格新高而 DIF 走低 → 顶背离
+
+  const top = macdDivergence(seq, dif)
+  assert.equal(top.top, true)
+  assert.equal(top.bottom, false)
+
+  // 底背离：价格新低而极值点 DIF 走高
+  dif[30] = -1.0
+  dif[57] = -0.5
+  const bottom = macdDivergence(seq, dif)
+  assert.equal(bottom.bottom, true)
+  assert.equal(bottom.top, false)
+
+  // 新鲜度：近窗极值挪出最后 5 根（如第 50 根）→ 不再触发
+  dif[57] = 0; dif[50] = 0.5; highs[57] = 10; highs[50] = 21
+  const stale = macdDivergence(seq, dif)
+  assert.equal(stale.top, false)
+
+  // evaluateRule 通路：防重放 + 数据不足
+  dif[57] = 0; dif[50] = 0; highs[57] = 21; highs[50] = 10
+  const rule = { kind: 'macd_top_div', symbol: 'X', period: '15m' }
+  const st = { ...freshState(), lastBarT: seq[n - 1].t }
+  const again = evaluateRule(rule, st, { bars: seq })
+  assert.equal(again.hit, false)
+  assert.equal(again.detail, 'no new bar')
+  const short = Array.from({ length: 39 }, (_, i) => mk(10, 10))
+  assert.equal(evaluateRule(rule, freshState(), { bars: short }).detail, 'insufficient bars')
+  assert.match(ruleSummary({ kind: 'macd_top_div', name: '沪金', symbol: 'AU2606', period: '30m' }), /MACD 顶背离 · 30m/)
+  assert.match(ruleSummary({ kind: 'macd_bottom_div', name: '沪金', symbol: 'AU2606', period: '60m' }), /MACD 底背离 · 60m/)
 })

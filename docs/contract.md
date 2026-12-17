@@ -54,6 +54,7 @@ interface AlertRule {
     | 'price_above' | 'price_below'          // 最新价 ≥ / ≤ threshold
     | 'pct_above'   | 'pct_below'            // 涨跌幅 ≥ / ≤ threshold（%）
     | 'macd_golden' | 'macd_dead'            // DIF 上穿/下穿 DEA（period 周期）
+    | 'macd_top_div' | 'macd_bottom_div'   // MACD 顶/底背离（period 周期；双窗口 2×20 根，近窗极值须在最后 5 根内）
     | 'kdj_j_above' | 'kdj_j_below'          // J ≥ / ≤ threshold，穿越判定
   threshold: number                // kind 需要数值阈值时使用（MACD 交叉类忽略）
   period: Period                   // 指标类规则的 K 线周期；价格类忽略
@@ -95,6 +96,7 @@ interface AlertState {
 crossedAbove(prev, now, thr) => prev !== null && prev < thr && now >= thr
 crossedBelow(prev, now, thr) => prev !== null && prev > thr && now <= thr
 // 金叉：prev DIF ≤ prev DEA 且 now DIF > now DEA（死叉反之）
+// 顶背离：近窗最高价 > 前窗最高价 且 近窗极值点 DIF < 前窗极值点 DIF（底背离反之）
 ```
 
 指标类规则只在**新收盘 bar**出现时评估一次（`state.lastBarT` 防重放）；重启后 `lastBarT`

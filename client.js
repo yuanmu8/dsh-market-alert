@@ -68,7 +68,7 @@ window.__ModuleLoader__.load({
     // 条件下拉的分组（optgroup）：[组名, [[kind, 中文label], ...]]
     const KIND_GROUPS = [
       ['价格类', [['price_above', '价格 ≥'], ['price_below', '价格 ≤'], ['pct_above', '涨幅 ≥'], ['pct_below', '跌幅 ≤'], ['turnover_above', '换手率上穿 (%)'], ['volume_ratio_above', '量比上穿']]],
-      ['MACD', [['macd_golden', 'MACD 金叉'], ['macd_dead', 'MACD 死叉']]],
+      ['MACD', [['macd_golden', 'MACD 金叉'], ['macd_dead', 'MACD 死叉'], ['macd_top_div', 'MACD 顶背离'], ['macd_bottom_div', 'MACD 底背离']]],
       ['KDJ', [['kdj_j_above', 'KDJ J ≥'], ['kdj_j_below', 'KDJ J ≤']]],
       ['RSI', [['rsi_above', 'RSI 上穿'], ['rsi_below', 'RSI 下穿']]],
       ['BOLL', [['boll_touch_upper', 'BOLL 触及上轨'], ['boll_touch_low', 'BOLL 触及下轨'], ['boll_break_upper', 'BOLL 突破上轨'], ['boll_break_low', 'BOLL 跌破下轨']]],

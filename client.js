@@ -910,7 +910,8 @@ window.__ModuleLoader__.load({
         if (!factorName) { setFactorSer(null); return }
         let dead = false
         const pull = () => call('factor.values', { symbol, period })
-          .then((r) => { if (!dead) setFactorSer(r.values?.[factorName]?.full ?? null) })
+          // full = 全长序列（host ≥0.9.2）；旧 host 只有 60 点 series，退回使用（只覆盖最近 60 根）
+          .then((r) => { const v = r.values?.[factorName]; if (!dead) setFactorSer(v?.full ?? v?.series ?? null) })
           .catch(() => {})
         pull()
         const t = setInterval(pull, 60_000)

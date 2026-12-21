@@ -1028,6 +1028,43 @@ export function apply(ctx, config) {
             if (factorValuesCache.key === cacheKey && Date.now() - factorValuesCache.at < 60_000) {
             return send({ ok: true, ...factorValuesCache.value })
           }
+            const bars = await engine.provider.bars(symbol, period, 300)
+            const fields = {
+              open: bars.map((b) => b.o),
+              high: bars.map((b) => b.h),
+              low: bars.map((b) => b.l),
+              close: bars.map((b) => b.c),
+              volume: bars.map((b) => b.v ?? 0),
+            }
+            const values = {}
+            const horizon = ADAPTIVE_HORIZON[period] ?? 5
+            const close = bars.map((b) => b.c)
+            for (const factor of store.snapshot.factors) {
+              if (!factor.active) continue
+              try {
+                const series = evaluateExpression(factor.expression, bars)
+                const last = series[series.length - 1]
+                const eff = computeEffectiveness(series, close, horizon)
+                values[factor.name] = {
+                  last: Number.isFinite(last) ? last : null,
+                  series: series.slice(-60).map((v) => (Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : null)),
+                  full: series.map((v) => (Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : null)),
+                  eff,
+                  category: factor.category,
+                  description: factor.description,
+                  source: factor.source,
+                  factorId: factor.id,
+                }
+              } catch (error) {
+                values[factor.name] = { last: null, series: [], error: String(error.message ?? error), category: factor.category, source: factor.source, factorId: factor.id }
+              }
+            }
+            const payload = { values, barCount: bars.length, lastBarT: bars[bars.length - 1]?.t ?? null, horizon }
+            factorValuesCache.at = Date.now()
+            factorValuesCache.key = cacheKey
+            factorValuesCache.value = payload
+            return send({ ok: true, ...payload })
+          }
 
           // payload { symbols: [], period? } → 因子雷达矩阵：
           // rows: [{ symbol, values: { 因子名: { last, pct, dir, ic } } }]
@@ -1093,43 +1130,6 @@ export function apply(ctx, config) {
             factorValuesCache.at = Date.now()
             factorValuesCache.value = value
             return send({ ok: true, ...value })
-          }
-            const bars = await engine.provider.bars(symbol, period, 300)
-            const fields = {
-              open: bars.map((b) => b.o),
-              high: bars.map((b) => b.h),
-              low: bars.map((b) => b.l),
-              close: bars.map((b) => b.c),
-              volume: bars.map((b) => b.v ?? 0),
-            }
-            const values = {}
-            const horizon = ADAPTIVE_HORIZON[period] ?? 5
-            const close = bars.map((b) => b.c)
-            for (const factor of store.snapshot.factors) {
-              if (!factor.active) continue
-              try {
-                const series = evaluateExpression(factor.expression, bars)
-                const last = series[series.length - 1]
-                const eff = computeEffectiveness(series, close, horizon)
-                values[factor.name] = {
-                  last: Number.isFinite(last) ? last : null,
-                  series: series.slice(-60).map((v) => (Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : null)),
-                  full: series.map((v) => (Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : null)),
-                  eff,
-                  category: factor.category,
-                  description: factor.description,
-                  source: factor.source,
-                  factorId: factor.id,
-                }
-              } catch (error) {
-                values[factor.name] = { last: null, series: [], error: String(error.message ?? error), category: factor.category, source: factor.source, factorId: factor.id }
-              }
-            }
-            const payload = { values, barCount: bars.length, lastBarT: bars[bars.length - 1]?.t ?? null, horizon }
-            factorValuesCache.at = Date.now()
-            factorValuesCache.key = cacheKey
-            factorValuesCache.value = payload
-            return send({ ok: true, ...payload })
           }
 
           if (method === 'bars') {

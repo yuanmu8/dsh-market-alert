@@ -1084,7 +1084,10 @@ window.__ModuleLoader__.load({
 
         // 因子副图窗格：曲线 + 阈值线 + 触发底纹，价格区标穿越圆点
         if (hasFactor) {
-          const ser = factorSer.slice(-view.length)
+          // 序列末对齐：60 点退回模式（旧 host）只覆盖最近 N 根，前面补 null 画在右侧
+          const raw = factorSer.slice(-view.length)
+          const padN = Math.max(0, view.length - raw.length)
+          const ser = padN > 0 ? [...Array(padN).fill(null), ...raw] : raw
           let fhi = -Infinity
           let flo = Infinity
           for (const v of ser) {

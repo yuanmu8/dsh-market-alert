@@ -1048,6 +1048,7 @@ export function apply(ctx, config) {
                 values[factor.name] = {
                   last: Number.isFinite(last) ? last : null,
                   series: series.slice(-60).map((v) => (Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : null)),
+                  full: series.map((v) => (Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : null)),
                   eff,
                   category: factor.category,
                   description: factor.description,

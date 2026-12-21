@@ -867,6 +867,10 @@ window.__ModuleLoader__.load({
       const [symbol, setSymbol] = React.useState(defaultSymbol)
       const [period, setPeriod] = React.useState('15m')
       const [indicator, setIndicator] = React.useState('macd')
+      const [factorName, setFactorName] = React.useState('')
+      const [factorThr, setFactorThr] = React.useState('0')
+      const [factorSer, setFactorSer] = React.useState(null)
+      const [factorList, setFactorList] = React.useState([])
       const [bars, setBars] = React.useState(null)
       const [quote, setQuote] = React.useState(null)
       const [error, setError] = React.useState('')
@@ -895,6 +899,23 @@ window.__ModuleLoader__.load({
         const timer = setInterval(load, 15_000)
         return () => clearInterval(timer)
       }, [load])
+
+      // 因子列表（副图下拉）；失败静默，不影响 K 线
+      React.useEffect(() => {
+        call('factor.list', {}).then((r) => setFactorList((r.factors ?? []).filter((f) => f.active))).catch(() => {})
+      }, [])
+
+      // 因子序列：随标的/周期/因子变化拉取，60 秒自动刷新（与因子库页同缓存节奏）
+      React.useEffect(() => {
+        if (!factorName) { setFactorSer(null); return }
+        let dead = false
+        const pull = () => call('factor.values', { symbol, period })
+          .then((r) => { if (!dead) setFactorSer(r.values?.[factorName]?.full ?? null) })
+          .catch(() => {})
+        pull()
+        const t = setInterval(pull, 60_000)
+        return () => { dead = true; clearInterval(t) }
+      }, [factorName, symbol, period])
 
       // 告警标记：按 barT 定位；价格类告警定位到事件时刻所在的最后一根 bar
       const markers = React.useMemo(() => {
@@ -941,11 +962,17 @@ window.__ModuleLoader__.load({
         const padR = 56
         const padB = 20
         const hasInd = indicator !== 'none' && IND_SERIES[indicator]
-        const priceH = (hasInd ? height * 0.52 : height * 0.72) - 12
-        const volTop = (hasInd ? height * 0.52 : height * 0.72) + 4
-        const volH = hasInd ? height * 0.13 : height - volTop - padB
+        const hasFactor = Boolean(factorName && factorSer && factorSer.some((v) => Number.isFinite(v)))
+        const thr = Number(factorThr)
+        const hasThr = Number.isFinite(thr)
+        const both = hasInd && hasFactor
+        const priceH = ((hasInd || hasFactor) ? (both ? height * 0.4 : height * 0.48) : height * 0.72) - 12
+        const volTop = priceH + 16
+        const volH = (hasInd || hasFactor) ? height * 0.1 : height - volTop - padB
         const indTop = volTop + volH + 8
-        const indH = height - indTop - padB
+        const indH = hasInd ? (hasFactor ? height * 0.16 : height - indTop - padB) : 0
+        const fTop = hasFactor ? indTop + indH + 8 : 0
+        const fH = hasFactor ? height - fTop - padB : 0
         const flatMas = maSeries.flat().filter((v) => v !== null && Number.isFinite(v))
         let hi = Math.max(...highs, ...flatMas)
         let lo = Math.min(...lows, ...flatMas)
@@ -1054,6 +1081,93 @@ window.__ModuleLoader__.load({
           g.fillText(`${indicator.toUpperCase()}  ${label}`, 4, indTop + 11)
         }
 
+        // 因子副图窗格：曲线 + 阈值线 + 触发底纹，价格区标穿越圆点
+        if (hasFactor) {
+          const ser = factorSer.slice(-view.length)
+          let fhi = -Infinity
+          let flo = Infinity
+          for (const v of ser) {
+            if (v !== null && Number.isFinite(v)) {
+              if (v > fhi) fhi = v
+              if (v < flo) flo = v
+            }
+          }
+          if (hasThr) { fhi = Math.max(fhi, thr); flo = Math.min(flo, thr) }
+          if (!Number.isFinite(fhi) || !Number.isFinite(flo)) { fhi = 1; flo = 0 }
+          let fspan = fhi - flo
+          if (fspan <= 0) { fspan = Math.abs(fhi) * 0.1 || 1; flo -= fspan / 2; fhi += fspan / 2 }
+          const fp = fspan * 0.08
+          flo -= fp; fhi += fp
+          const fyOf = (v) => fTop + fH * (1 - (v - flo) / (fhi - flo))
+
+          g.fillStyle = 'rgba(127,127,127,0.05)'
+          g.fillRect(0, fTop, width - padR, fH)
+          g.strokeStyle = 'rgba(127,127,127,0.25)'
+          g.beginPath(); g.moveTo(0, fTop - 4); g.lineTo(width - padR, fTop - 4); g.stroke()
+
+          // 触发底纹：序列穿越阈值的 bar 整格高亮（价格区顶部到因子区底部）
+          if (hasThr) {
+            g.fillStyle = 'rgba(184,134,11,0.10)'
+            for (let i = 1; i < ser.length; i += 1) {
+              const a = ser[i - 1]
+              const b = ser[i]
+              if (a === null || b === null || !Number.isFinite(a) || !Number.isFinite(b)) continue
+              if ((a - thr) * (b - thr) < 0) g.fillRect(xOf(i) - step / 2, 8, step, fTop + fH - 8)
+            }
+            // 阈值线
+            g.strokeStyle = 'rgba(184,134,11,0.55)'
+            g.setLineDash([5, 4])
+            g.beginPath(); g.moveTo(0, fyOf(thr)); g.lineTo(width - padR, fyOf(thr)); g.stroke()
+            g.setLineDash([])
+          }
+
+          // 因子数值轴 + 零轴
+          g.strokeStyle = 'rgba(127,127,127,0.18)'
+          g.fillStyle = 'rgba(127,127,127,0.85)'
+          for (let k3 = 0; k3 <= 2; k3 += 1) {
+            const v = flo + ((fhi - flo) * k3) / 2
+            const y = fyOf(v)
+            g.beginPath(); g.moveTo(0, y); g.lineTo(width - padR, y); g.stroke()
+            g.fillText(Number(v).toFixed(Math.abs(fhi) < 10 ? 2 : 0), width - padR + 4, y + 3)
+          }
+          if (flo < 0 && fhi > 0) {
+            g.strokeStyle = 'rgba(127,127,127,0.3)'
+            g.beginPath(); g.moveTo(0, fyOf(0)); g.lineTo(width - padR, fyOf(0)); g.stroke()
+          }
+
+          // 因子曲线（品牌色）
+          g.strokeStyle = T.brand
+          g.lineWidth = 1.2
+          g.beginPath()
+          let fstarted = false
+          for (let i = 0; i < ser.length; i += 1) {
+            const v = ser[i]
+            if (v === null || !Number.isFinite(v)) { fstarted = false; continue }
+            if (!fstarted) { g.moveTo(xOf(i), fyOf(v)); fstarted = true } else g.lineTo(xOf(i), fyOf(v))
+          }
+          g.stroke()
+          g.lineWidth = 1
+
+          // 穿越点：价格区顶部小圆点（醒目但不挤占告警三角）
+          if (hasThr) {
+            g.fillStyle = T.brand
+            for (let i = 1; i < ser.length; i += 1) {
+              const a = ser[i - 1]
+              const b = ser[i]
+              if (a === null || b === null || !Number.isFinite(a) || !Number.isFinite(b)) continue
+              if ((a - thr) * (b - thr) < 0) {
+                g.beginPath(); g.arc(xOf(i), yOf(view[i].h) - 14, 3, 0, Math.PI * 2); g.fill()
+              }
+            }
+          }
+
+          // 面板标题与悬停值
+          const fhi2 = hover !== null && hover >= 0 && hover < view.length ? hover : view.length - 1
+          const fv = ser[fhi2]
+          g.fillStyle = 'rgba(127,127,127,0.9)'
+          g.fillText(`FACTOR ${factorName}${hasThr ? `  阈值 ${thr}` : ''}  当前 ${fv !== null && Number.isFinite(fv) ? fv.toFixed(2) : '—'}`, 4, fTop + 11)
+        }
+
         // 蜡烛（红涨绿跌）
         for (let i = 0; i < view.length; i += 1) {
           const b = view[i]
@@ -1119,7 +1233,7 @@ window.__ModuleLoader__.load({
         g.fillText(tAt(0), 2, height - 6)
         g.fillText(tAt(Math.floor(view.length / 2)), width / 2 - 24, height - 6)
         g.fillText(tAt(view.length - 1), width - padR - 70, height - 6)
-      }, [bars, hover, markers, indicator])
+      }, [bars, hover, markers, indicator, factorName, factorSer, factorThr])
 
       // 头部信息行：悬停 bar 或最新 bar 的 OHLC + MA
       const viewNow = bars ? bars.slice(-120) : null
@@ -1176,6 +1290,20 @@ window.__ModuleLoader__.load({
               title: 'K 线下方的副图指标',
             },
               ...INDICATOR_OPTS.map(([val, label]) => h('option', { key: val, value: val }, label))),
+            h('select', {
+              style: { ...S.input, appearance: 'auto', maxWidth: 150 },
+              value: factorName,
+              onChange: (e) => setFactorName(e.target.value),
+              title: '因子副图：在下方追加一格因子曲线，价格区圆点 = 因子穿越阈值的 bar',
+            },
+              h('option', { key: '', value: '' }, '因子副图（关）'),
+              ...factorList.map((f) => h('option', { key: f.name, value: f.name }, f.name))),
+            factorName ? h('input', {
+              style: { ...S.input, width: 64, maxWidth: 64 },
+              value: factorThr,
+              title: '因子阈值：穿越该值视为触发，画虚线并在价格区标圆点',
+              onChange: (e) => setFactorThr(e.target.value),
+            }) : null,
             h('button', { style: S.btn, onClick: load, disabled: loading }, loading ? '刷新中…' : '刷新'),
             quote ? h('span', { style: { marginLeft: 'auto', fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 12 } },
               `${Number(quote.price).toFixed(2)} `,
@@ -1187,12 +1315,12 @@ window.__ModuleLoader__.load({
           error ? h('div', { style: { ...S.muted, color: T.err, marginTop: 6 } }, `K 线不可用：${error}`) : null,
           h('canvas', {
             ref: canvasRef,
-            style: { width: '100%', height: 400, marginTop: 8, borderRadius: 8, cursor: 'crosshair' },
+            style: { width: '100%', height: factorName ? 500 : 400, marginTop: 8, borderRadius: 8, cursor: 'crosshair' },
             onMouseMove,
             onMouseLeave: () => setHover(null),
           }),
           h('div', { style: { ...S.muted, marginTop: 6, fontSize: 11 } },
-            `▲ 标记 = 告警触发位置（未确认橙色 / 已确认灰色）。当前周期 ${period}，每 15 秒自动刷新。`)))
+            `▲ 标记 = 告警触发位置（未确认橙色 / 已确认灰色）。${factorName ? `因子副图底纹/价格区圆点 = ${factorName} 穿越阈值 ${factorThr || 0}。` : ''}当前周期 ${period}，每 15 秒自动刷新。`)))
     }
 
     // 标的选择：默认从自选列表搜索选择（文本框过滤 + 列表），「手动输入」切换后直接填 symbol

@@ -523,6 +523,7 @@ window.__ModuleLoader__.load({
           h('button', { style: S.tab(tab === 'chart'), onClick: () => setTab('chart') }, 'K 线'),
           h('button', { style: S.tab(tab === 'feed'), onClick: () => setTab('feed') }, '事件'),
           h('button', { style: S.tab(tab === 'factors'), onClick: () => setTab('factors') }, '因子库'),
+          h('button', { style: S.tab(tab === 'matrix'), onClick: () => setTab('matrix') }, '雷达'),
           h('button', { style: S.tab(tab === 'rules'), onClick: () => setTab('rules') }, `告警规则 ${rules.length}`),
           h('button', { style: S.tab(tab === 'events'), onClick: () => setTab('events') }, `告警记录 ${unacked ? `(${unacked} 未确认)` : ''}`)),
 
@@ -541,6 +542,8 @@ window.__ModuleLoader__.load({
         tab === 'feed' ? h(FeedTab, { notify: setNotice }) : null,
 
         tab === 'factors' ? h(FactorsTab, { watchlist, notify: setNotice }) : null,
+
+        tab === 'matrix' ? h(MatrixTab, { watchlist, notify: setNotice }) : null,
 
         tab === 'rules' ? h(RulesTab, {
           rules, data, watchlist, form, setForm, editing, setEditing, openEdit, busy,
@@ -861,6 +864,125 @@ window.__ModuleLoader__.load({
           fixed: [0, 100],
         }
       },
+    }
+
+    // ---- 因子雷达 ---------------------------------------------------------
+
+    const MATRIX_PERIODS = ['15m', '30m', '60m', '1d']
+
+    /** 雷达格子底色：score>0 红（IC 方向看多）、<0 绿（看空），强度按 |score| */
+    function matrixCellBg(score) {
+      if (!Number.isFinite(score) || score === 0) return 'transparent'
+      const a = Math.min(0.75, Math.abs(score) * 1.2 + 0.08)
+      return score > 0 ? `rgba(229,57,53,${a})` : `rgba(46,164,79,${a})`
+    }
+
+    function MatrixTab({ watchlist, notify }) {
+      const [period, setPeriod] = React.useState('60m')
+      const [q, setQ] = React.useState('')
+      const [data, setData] = React.useState(null) // { factors, rows }
+      const [loading, setLoading] = React.useState(false)
+      const [dirOnly, setDirOnly] = React.useState(true) // 只显示有 IC 方向的因子行
+
+      const load = React.useCallback(async () => {
+        const symbols = [...new Set((watchlist ?? []).map((w) => w.symbol).filter(Boolean))]
+        if (!symbols.length) return
+        setLoading(true)
+        try {
+          const res = await call('factor.matrix', { symbols, period })
+          setData(res)
+        } catch (e) { notify?.({ tone: 'err', text: `雷达加载失败：${e.message ?? e}` }) }
+        finally { setLoading(false) }
+      }, [period, watchlist])
+
+      React.useEffect(() => { load() }, [load])
+      React.useEffect(() => {
+        const t = setInterval(load, 60_000)
+        return () => clearInterval(t)
+      }, [load])
+
+      const symbols = React.useMemo(() => (data?.rows ?? []).map((r) => r.symbol), [data])
+      const rows = React.useMemo(() => {
+        const list = data?.factors ?? []
+        const scored = list.map((f) => {
+          let peak = 0
+          for (const r of data?.rows ?? []) {
+            const v = r.values?.[f.name]
+            if (v && v.dir) {
+              const score = v.dir * (v.pct * 2 - 1)
+              if (Math.abs(score) > Math.abs(peak)) peak = score
+            }
+          }
+          return { ...f, peak }
+        })
+        const q2 = q.trim().toUpperCase()
+        return scored
+          .filter((f) => (dirOnly ? Math.abs(f.peak) > 0 : true))
+          .filter((f) => (q2 ? f.name.includes(q2) || (f.description ?? '').toUpperCase().includes(q2) : true))
+          .sort((a, b) => Math.abs(b.peak) - Math.abs(a.peak))
+      }, [data, q, dirOnly])
+
+      const fmt = (v) => {
+        if (v === null || v === undefined || !Number.isFinite(v)) return '—'
+        const abs = Math.abs(v)
+        if (abs >= 1e5 || (abs > 0 && abs < 0.01)) return v.toExponential(1)
+        if (abs >= 1000) return String(Math.round(v))
+        return String(Math.round(v * 100) / 100)
+      }
+
+      return h('div', null,
+        h('div', { style: { ...S.card } },
+          h('div', { style: { ...S.row, flexWrap: 'wrap' } },
+            ...MATRIX_PERIODS.map((p) => h('button', {
+              key: p,
+              style: { ...S.btn, ...(period === p ? { borderColor: T.brand, color: T.brand } : {}) },
+              onClick: () => setPeriod(p),
+            }, p)),
+            h('input', {
+              style: { ...S.input, maxWidth: 180 },
+              value: q, placeholder: '搜因子名/说明',
+              onChange: (e) => setQ(e.target.value),
+            }),
+            h('button', {
+              style: { ...S.btn, ...(dirOnly ? { borderColor: T.brand, color: T.brand } : {}) },
+              title: '只显示至少在一个标的上可判方向的因子（有 IC）',
+              onClick: () => setDirOnly((v) => !v),
+            }, dirOnly ? '仅有效因子' : '全部因子'),
+            h('button', { style: S.btn, onClick: load, disabled: loading }, loading ? '计算中…' : '刷新'),
+            h('span', { style: { marginLeft: 'auto', ...S.muted, fontSize: 11 } },
+              `行按信号强度排序 · 格底色 = IC 方向 × 当前分位 · 60s 缓存`))),
+        !symbols.length && !loading ? h('div', { style: { ...S.card, ...S.muted } }, '自选列表为空——先到「自选」页添加标的。') : null,
+        h('div', { style: { ...S.card, overflowX: 'auto' } },
+          h('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: 12 } },
+            h('thead', null,
+              h('tr', null,
+                h('th', { style: { textAlign: 'left', padding: '5px 8px', borderBottom: `2px solid ${T.border}`, position: 'sticky', left: 0, background: T.card, minWidth: 150 } }, '因子'),
+                ...symbols.map((sym) => {
+                  const w = (watchlist ?? []).find((x) => x.symbol === sym)
+                  return h('th', { key: sym, style: { textAlign: 'right', padding: '5px 8px', borderBottom: `2px solid ${T.border}`, whiteSpace: 'nowrap' } },
+                    w?.name && w.name !== sym ? `${w.name}` : sym)
+                }))),
+            h('tbody', null,
+              ...rows.map((f) => h('tr', { key: f.name },
+                h('td', { style: { padding: '3px 8px', borderBottom: `1px solid ${T.border}`, position: 'sticky', left: 0, background: T.card, whiteSpace: 'nowrap' }, title: `${f.expression ?? ''}\n${f.description ?? ''}` },
+                  h('span', { style: { fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 11.5 } }, f.name)),
+                ...symbols.map((sym) => {
+                  const r = (data?.rows ?? []).find((x) => x.symbol === sym)
+                  const v = r?.values?.[f.name]
+                  const score = v && v.dir ? v.dir * (v.pct * 2 - 1) : NaN
+                  const tip = v ? `${sym} ${f.name}\n当前 ${fmt(v.last)}（分位 ${(v.pct * 100).toFixed(0)}%）\nIC ${v.ic ?? '—'} → ${v.dir > 0 ? '因子值高=看多' : v.dir < 0 ? '因子值高=看空' : '方向未知'}` : (r?.error ?? '—')
+                  return h('td', {
+                    key: sym,
+                    title: tip,
+                    style: {
+                      padding: '3px 8px', textAlign: 'right', borderBottom: `1px solid ${T.border}`,
+                      background: matrixCellBg(score),
+                      fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 11.5,
+                      whiteSpace: 'nowrap', cursor: 'help',
+                      color: Number.isFinite(score) && Math.abs(score) > 0.6 ? '#fff' : undefined,
+                    },
+                  }, v ? fmt(v.last) : '—')
+                })))))))
     }
 
     function ChartTab({ watchlist, events, defaultSymbol, onSymbolChange }) {

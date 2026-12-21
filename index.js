@@ -1026,8 +1026,74 @@ export function apply(ctx, config) {
             if (!normalizeSymbol(symbol)) return send({ ok: false, error: `无法识别的标的：${symbol}` }, 400)
             const cacheKey = `${symbol}|${period}`
             if (factorValuesCache.key === cacheKey && Date.now() - factorValuesCache.at < 60_000) {
+            return send({ ok: true, ...factorValuesCache.value })
+          }
+
+          // payload { symbols: [], period? } → 因子雷达矩阵：
+          // rows: [{ symbol, values: { 因子名: { last, pct, dir, ic } } }]
+          // pct = 当前值在自身序列里的分位（0-1）；dir = 该因子在该标的的 IC 方向（+1/-1）
+          // score = dir × (pct×2−1) ∈ [-1,1]，>0 看多 <0 看空（按 IC 方向解释）
+          if (method === 'factor.matrix') {
+            const mPeriod = String(p.period ?? '60m')
+            if (!PERIODS_ALLOWED.has(mPeriod)) return send({ ok: false, error: `不支持的周期：${mPeriod}` }, 400)
+            const symbols = (Array.isArray(p.symbols) ? p.symbols : [])
+              .map((s) => String(s ?? '').trim()).filter(Boolean).slice(0, 12)
+            if (!symbols.length) return send({ ok: false, error: 'symbols 不能为空' }, 400)
+            const cacheKey = `matrix|${mPeriod}|${symbols.join(',')}`
+            if (factorValuesCache.key === cacheKey && Date.now() - factorValuesCache.at < 60_000) {
               return send({ ok: true, ...factorValuesCache.value })
             }
+            const factors = store.snapshot.factors.filter((f) => f.active)
+            const horizon = ADAPTIVE_HORIZON[mPeriod] ?? 5
+            const rows = []
+            for (const sym of symbols) {
+              const norm = normalizeSymbol(sym)
+              if (!norm) { rows.push({ symbol: sym, error: '代码无法识别' }); continue }
+              let bars
+              try {
+                bars = await engine.provider.bars(norm.symbol, mPeriod, 300)
+              } catch (e) { rows.push({ symbol: norm.symbol, error: String(e.message || e) }); continue }
+              const fields = {
+                open: bars.map((b) => b.o),
+                high: bars.map((b) => b.h),
+                low: bars.map((b) => b.l),
+                close: bars.map((b) => b.c),
+                volume: bars.map((b) => b.v ?? 0),
+              }
+              const close = bars.map((b) => b.c)
+              const values = {}
+              for (const factor of factors) {
+                try {
+                  const series = evaluateExpression(factor.expression, bars)
+                  if (!Array.isArray(series)) continue
+                  const finite = series.filter((v) => Number.isFinite(v))
+                  if (finite.length < 60) continue
+                  const last = series[series.length - 1]
+                  if (!Number.isFinite(last)) continue
+                  const below = finite.reduce((s, v) => s + (v < last ? 1 : 0), 0)
+                  const pct = finite.length > 1 ? below / (finite.length - 1) : 0.5
+                  let dir = 0
+                  let ic = null
+                  try {
+                    const eff = computeEffectiveness(series, close, horizon)
+                    if (eff && Number.isFinite(eff.ic)) { ic = eff.ic; dir = eff.ic >= 0 ? 1 : -1 }
+                  } catch { /* 有效性缺失时 dir=0，格子只显示数值不判色 */ }
+                  values[factor.name] = {
+                    last: Math.round(last * 1e4) / 1e4,
+                    pct: Math.round(pct * 100) / 100,
+                    dir,
+                    ic,
+                  }
+                } catch { /* 单因子失败跳过 */ }
+              }
+              rows.push({ symbol: norm.symbol, values })
+            }
+            const value = { period: mPeriod, factors: factors.map((f) => ({ name: f.name, category: f.category })), rows }
+            factorValuesCache.key = cacheKey
+            factorValuesCache.at = Date.now()
+            factorValuesCache.value = value
+            return send({ ok: true, ...value })
+          }
             const bars = await engine.provider.bars(symbol, period, 300)
             const fields = {
               open: bars.map((b) => b.o),

@@ -24,6 +24,7 @@
     "lib/etf.js",
     "lib/recorder.js",
     "test/shared.test.mjs",
+    "test/rule-update.test.mjs",
     "test/datasource.test.mjs",
     "test/recorder.test.mjs",
     "cordis.patch.yml",

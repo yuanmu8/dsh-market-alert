@@ -43,6 +43,20 @@ git clone https://github.com/yuanmu8/dsh-market-alert.git
 - **休市休眠**：非交易时段跳过评估、不更新基线（N-05）；数据源失败跳过并记录原因，恢复自动继续。
 - **降级标识**：腾讯主源失败切新浪备源时，行情与面板显示「备源」标记（W-06）。
 
+## 配置
+
+`cordis.patch.yml` 的 `config` 段（默认全开，保持完整行为）：
+
+| 配置项 | 说明 |
+|---|---|
+| `pollIntervalMs` | 告警评估循环间隔（默认 5000） |
+| `quoteRefreshMs` | 自选快照广播间隔（默认 4000） |
+| `enableFactors` | 因子库：内置因子播种 + factor.* 面板接口 |
+| `enableFeed` | 事件驱动：快讯轮询 / 投递目录 / ETF 热度与资金流 / 事件布防 |
+| `enableRecorder` | 数据录制器：快照 / bar / 告警标签 → `~/.dsh/market-alert/record/*.jsonl` |
+
+用不到的子系统设为 `false` 可省对应定时器与外部请求（对应面板接口会返回「未启用」）。
+
 ## 面板
 
 侧栏「行情告警」图标进入，三个标签页：自选 / 告警规则 / 告警记录。
@@ -56,7 +70,7 @@ Schema、穿越判定语义与 Host↔Client 通道定义。
 ## 测试
 
 ```
-node --test test/shared.test.mjs
+node --test test/
 ```
 
 覆盖指标口径（MACD/KDJ/RSI/SMA/BOLL/ATR）、穿越判定、规则评估防重放与状态机迁移。

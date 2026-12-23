@@ -3,7 +3,7 @@
  *
  * 职责：
  * 1. 装配 StateStore（~/.dsh/market-alert/state.json）与 AlertEngine 评估循环；
- * 2. POST /api/market-alert：面板 JSON-RPC
+ * 2. POST /api/market-alert：面板 JSON-RPC（routes 方法表统一分发）
  *      state / search / watch.* / rule.* / group.* / event.* / bars / quotes
  *      / webhook.get / webhook.set / market.index
  *      / feed.latest / feed.arm / etf.roster / etf.flow / etf.heat（事件驱动，见 contract §7）；
@@ -11,6 +11,7 @@
  * 4. 快讯轮询（60s，新浪财经快讯 → 命中 ETF → 入 store 事件池）、投递目录扫描
  *    （10s，~/.dsh/market-alert/enriched/*.json → enrichEvent → 改名 .done）、
  *    临时规则过期清理（expiresAt < now 的规则删除）。
+ *    因子库 / 事件驱动 / 录制器三个子系统可经配置 enableFactors / enableFeed / enableRecorder 关闭。
  *
  * 告警评估全部在 Host 侧：浏览器关闭后规则照常触发，重开面板经 SSE 收到新告警。
  *
@@ -36,6 +37,8 @@ export const name = 'market-alert'
 
 const ROUTE = '/api/market-alert'
 const STREAM_ROUTE = '/api/market-alert/stream'
+/** 行情录制与指数快照共用的三大 A 股指数。 */
+const INDEX_SYMBOLS = ['sh000001', 'sz399001', 'sz399006']
 
 /** 快讯轮询间隔；首次启动只记 lastId 不灌历史。 */
 const FEED_POLL_MS = 60_000
@@ -89,6 +92,12 @@ class RpcError extends Error {
     this.status = status
   }
 }
+
+/** JSON 响应；路由 handler 可直接返回它原样下发（用于 ok:false + 附加字段的场景）。 */
+const jsonResponse = (value, status = 200) => new Response(JSON.stringify(value), {
+  status,
+  headers: { 'content-type': 'application/json; charset=utf-8' },
+})
 
 /** 需要阈值的条件：统一走 shared.js 的 needsThresholdKind（价格/涨跌幅/换手率/量比/KDJ/RSI/价格穿越 MA）。 */
 const needsThreshold = needsThresholdKind
@@ -199,6 +208,62 @@ function normalizeParams(payload) {
 const extraKey = (extra) => JSON.stringify(Array.isArray(extra) && extra.length ? extra : [])
 
 /**
+ * 计算 rule.update 的 patch 与基线是否失效（纯函数，便于测试）。
+ * factors 为当前因子库（内置 + 自定义），仅用于校验因子条件引用。
+ * 返回 { patch, baselineChanged }；校验失败抛 RpcError。
+ */
+export function computeRuleUpdatePatch(p, existing, factors = []) {
+  const patch = {}
+  if (p.symbol !== undefined) {
+    const norm = normalizeSymbol(cleanText(p.symbol, SYMBOL_MAX))
+    if (!norm) throw new RpcError(`无法识别的标的：${String(p.symbol)}`)
+    patch.symbol = norm.symbol
+  }
+  if (p.name !== undefined) patch.name = cleanText(p.name, NAME_MAX) || patch.symbol || existing.symbol
+  if (p.kind !== undefined) { patch.kind = String(p.kind); assertKind(patch.kind) }
+  if (p.factor !== undefined) {
+    const factorName = cleanText(p.factor, 64).toUpperCase()
+    if ((patch.kind ?? existing.kind).startsWith('factor_')) {
+      if (!factors.some((fd) => fd.name === factorName)) {
+        throw new RpcError(`因子不存在：${factorName}（请在因子库中先创建）`)
+      }
+      patch.factor = factorName
+    }
+  }
+  if (p.period !== undefined) { patch.period = String(p.period); assertPeriod(patch.period) }
+  if (p.threshold !== undefined) patch.threshold = toThreshold(p.threshold, '')
+  if (p.logic !== undefined) patch.logic = assertLogic(p.logic)
+  if (p.mode !== undefined) patch.mode = p.mode === 'every' ? 'every' : 'once'
+  if (p.cooldownMin !== undefined) patch.cooldownMin = Math.max(1, Math.min(1440, Number(p.cooldownMin) || 5))
+  if (p.enabled !== undefined) patch.enabled = Boolean(p.enabled)
+  if (p.minCross !== undefined) {
+    const mc = normalizeMinCross(p.minCross)
+    if (mc !== undefined) patch.minCross = mc
+  }
+  Object.assign(patch, normalizeParams(p))
+
+  // 改周期而未带 extra：附加条件整体跟随新周期（条件组共用一个周期）
+  const basePeriod = patch.period ?? existing.period ?? DEFAULT_PERIOD
+  if (p.extra !== undefined) {
+    patch.extra = normalizeExtra(p.extra, basePeriod)
+  } else if (patch.period !== undefined && Array.isArray(existing.extra) && existing.extra.length) {
+    patch.extra = existing.extra.map((cond) => ({ ...cond, period: patch.period }))
+  }
+
+  const merged = { ...existing, ...patch }
+  if (needsThreshold(merged.kind)
+    && (merged.threshold === null || merged.threshold === undefined || merged.threshold === '' || !Number.isFinite(Number(merged.threshold)))) {
+    throw new RpcError('该规则类型需要阈值，请填写数字')
+  }
+  const baselineChanged = merged.symbol !== existing.symbol
+    || merged.kind !== existing.kind
+    || merged.period !== existing.period
+    || (merged.logic ?? 'AND') !== (existing.logic ?? 'AND')
+    || extraKey(merged.extra) !== extraKey(existing.extra)
+  return { patch, baselineChanged }
+}
+
+/**
  * 分组统计（group.list / state.groups 共用）：
  * [{ group, symbols, rules, enabledRules }]，规则按其标的所在分组归属；
  * 标的不在自选里的规则归入「未分组」。
@@ -238,6 +303,12 @@ export function apply(ctx, config) {
   }
   const intervalMs = Math.max(1_000, Number(config?.pollIntervalMs) || 5_000)
   const refreshMs = Math.max(2_000, Number(config?.quoteRefreshMs) || 4_000)
+  // 子系统开关（默认全开，保持既有行为）：不用的关掉可省对应定时器与外部请求
+  const flags = {
+    factors: config?.enableFactors !== false,   // 因子库（播种内置因子 + factor.* 路由）
+    feed: config?.enableFeed !== false,         // 事件驱动（快讯轮询 / 投递目录 / ETF 热度 / 布防）
+    recorder: config?.enableRecorder !== false, // 数据录制器（快照 / bar / 告警标签 → record/*.jsonl）
+  }
 
   const store = new StateStore({ logger })
   const engine = new AlertEngine({ store, logger, intervalMs })
@@ -245,25 +316,36 @@ export function apply(ctx, config) {
   ctx.effect(() => () => engine.stop())
 
   // 因子库：幂等播种内置因子（81 个），结果缓存避免面板轮询反复计算
-  const seededFactors = store.seedFactors(builtinFactorDefs())
-  if (seededFactors) logger.info(`[market-alert] factor library seeded ${seededFactors} builtin factors`)
+  if (flags.factors) {
+    const seededFactors = store.seedFactors(builtinFactorDefs())
+    if (seededFactors) logger.info(`[market-alert] factor library seeded ${seededFactors} builtin factors`)
+  }
   const factorValuesCache = { at: 0, key: '', value: null }
 
   // 事件驱动数据源（contract §7）：快讯 + ETF 资金流；构造位置跟随 engine/provider
-  const newsProvider = new NewsProvider({ logger })
-  const etfFlowProvider = new EtfFlowProvider({ logger })
+  const newsProvider = flags.feed ? new NewsProvider({ logger }) : null
+  const etfFlowProvider = flags.feed ? new EtfFlowProvider({ logger }) : null
 
   // 数据录制器（v0.8.0）：五档快照 / bar / 快讯全文 / 告警+标签 / ETF 资金流 → record/*.jsonl。
-  // 严格旁路：录制失败只 warn，绝不影响引擎与 UI。
-  const recorder = new Recorder({ logger })
-  ctx.effect(() => () => recorder.stop())
+  // 严格旁路：录制失败只 warn，绝不影响引擎与 UI。关闭时用 no-op 存根，调用点无需判空。
+  const recorder = flags.recorder
+    ? new Recorder({ logger })
+    : {
+        stop() {},
+        alert() {},
+        quotes() {},
+        feed() {},
+        bars() {},
+        etfFlow() {},
+        backfillLabels: async () => {},
+        status() { return { enabled: false } },
+      }
+  if (flags.recorder) ctx.effect(() => () => recorder.stop())
 
-  // Webhook 推送（task-5）：在 host 侧包装 store.pushEvent（引擎所有新事件唯一入口）。
+  // Webhook 推送（task-5）：经 store 的 onEvent 回调挂入（引擎所有新事件唯一入口）。
   // 推送严格 fire-and-forget：配置未启用/URL 为空跳过，失败只 warn，绝不阻塞评估循环与 SSE。
   const notifier = new Notifier({ logger })
-  const originalPushEvent = store.pushEvent.bind(store)
-  store.pushEvent = (event) => {
-    const result = originalPushEvent(event)
+  store.onEvent = (event) => {
     try { recorder.alert(event, store.snapshot.rules.find((r) => r.id === event?.ruleId)) } catch { /* 录制旁路绝不抛 */ }
     const { webhookUrl = '', webhookEnabled = false } = store.snapshot.settings ?? {}
     if (webhookEnabled && webhookUrl) {
@@ -276,7 +358,6 @@ export function apply(ctx, config) {
         ruleId: event.ruleId,
       }).catch(() => { /* Notifier 内部已 warn，这里兜底不抛 */ })
     }
-    return result
   }
 
   // 自选快照广播节拍：有自选时定期向所有面板推 quotes（W-04）；同时喂给录制器（五档盘口去重后落盘）
@@ -362,23 +443,8 @@ export function apply(ctx, config) {
 
   // ---- 事件驱动：快讯 / 投递 / 临时规则 -----------------------------------
 
-  /** store 的 feed 方法由 lib/store.js 提供；缺失时（旧版 store）降级为空，不让路由 500。 */
-  const feedCall = (fn, fallback, ...args) => {
-    if (typeof store[fn] !== 'function') return fallback
-    try { return store[fn](...args) } catch (error) {
-      logger.warn(`[market-alert] store.${fn} failed: ${error?.message ?? error}`)
-      return fallback
-    }
-  }
-
-  /** 事件池快照（供 state 摘要 / mentions 统计）。 */
-  const allFeedEvents = () => {
-    const list = feedCall('listEvents', [], { limit: 10_000 })
-    return Array.isArray(list) ? list : []
-  }
-
   const feedSummary = () => {
-    const events = allFeedEvents()
+    const events = store.listEvents({ limit: 10_000 })
     return { count: events.length, unenriched: events.filter((e) => !e.enriched).length }
   }
 
@@ -386,7 +452,7 @@ export function apply(ctx, config) {
   const mentionCounts = () => {
     const since = Date.now() - MENTION_WINDOW_MS
     const counts = new Map()
-    for (const e of allFeedEvents()) {
+    for (const e of store.listEvents({ limit: 10_000 })) {
       // feed 条目自带 timeMs（ms）；兜底 at；都没有视为在窗口内
       const raw = e?.timeMs ?? e?.at
       if (raw !== undefined && raw !== null) {
@@ -406,6 +472,7 @@ export function apply(ctx, config) {
   let lastFeedId = null
   let feedPrimed = false
   const pollFeed = async () => {
+    if (!newsProvider) return
     try {
       const items = await newsProvider.latest({ limit: FEED_FETCH_LIMIT })
       const list = Array.isArray(items) ? items : []
@@ -421,7 +488,7 @@ export function apply(ctx, config) {
       if (!fresh.length) return
       recorder.feed(fresh) // 全文存档（store 只留 300 条，且 title 截 200）
       const enriched = fresh.map((e) => ({ ...e, etfs: matchEtfs(String(e?.title ?? e?.text ?? e?.summary ?? '')) }))
-      feedCall('addFeedEvents', 0, enriched)
+      store.addFeedEvents(enriched)
       lastFeedId = list[0]?.id ?? lastFeedId
       logger.info(`[market-alert] feed +${enriched.length} events (etf hits ${enriched.filter((e) => e.etfs?.length).length})`)
     } catch (error) {
@@ -431,7 +498,7 @@ export function apply(ctx, config) {
 
   /** 投递目录扫描：*.json（数组或单对象）→ enrichEvent → 成功改名 .done。目录不存在跳过。 */
   const scanEnriched = () => {
-    if (typeof store.enrichEvent !== 'function') return
+    if (!flags.feed) return
     try {
       if (!existsSync(ENRICH_DIR)) return
       const stat = statSync(ENRICH_DIR)
@@ -493,68 +560,71 @@ export function apply(ctx, config) {
     return removed
   }
 
-  const feedTimer = setInterval(() => {
-    pollFeed().catch(() => {})
-    purgeExpiredRules()
-  }, FEED_POLL_MS)
-  if (feedTimer.unref) feedTimer.unref()
-  ctx.effect(() => () => clearInterval(feedTimer))
+  if (flags.feed) {
+    const feedTimer = setInterval(() => {
+      pollFeed().catch(() => {})
+      purgeExpiredRules()
+    }, FEED_POLL_MS)
+    if (feedTimer.unref) feedTimer.unref()
+    ctx.effect(() => () => clearInterval(feedTimer))
 
-  const enrichTimer = setInterval(scanEnriched, ENRICH_SCAN_MS)
-  if (enrichTimer.unref) enrichTimer.unref()
-  ctx.effect(() => () => clearInterval(enrichTimer))
+    const enrichTimer = setInterval(scanEnriched, ENRICH_SCAN_MS)
+    if (enrichTimer.unref) enrichTimer.unref()
+    ctx.effect(() => () => clearInterval(enrichTimer))
+  }
 
   // ---- bar 录制（v0.8.0）：免费源分钟线只有 ~1970 根回看，落盘是唯一可回补资产 ----
-  const INDEX_SYMBOLS = ['sh000001', 'sz399001', 'sz399006']
-  // 盘中每 60s：自选+指数 的 5m/30m 最近 3 根已收盘 bar
-  const barTimer = setInterval(async () => {
-    const symbols = [...new Set([...store.snapshot.watchlist.map((w) => w.symbol), ...INDEX_SYMBOLS])]
-    for (const sym of symbols.slice(0, 30)) {
-      try {
-        if (!engine.provider.inSession(sym)) continue
-        for (const period of ['5m', '30m']) {
-          const bars = await engine.provider.bars(sym, period, 3, { keepForming: false })
-          if (Array.isArray(bars) && bars.length) recorder.bars(bars.map((b) => ({ ...b, symbol: sym })), period)
-        }
-      } catch { /* 单只失败跳过 */ }
-    }
-  }, BAR_RECORD_MS)
-  if (barTimer.unref) barTimer.unref()
-  ctx.effect(() => () => clearInterval(barTimer))
-  // 每日收盘后一次：自选+ETF 名册+指数 的日线最近 3 根（15:10 后首个 tick 触发，按日去重）
-  let dailyRecordedDay = null
-  const dailyBarTimer = setInterval(async () => {
-    try {
-      const now = Date.now()
-      const day = localDayOf(now)
-      if (dailyRecordedDay === day) return
-      const bjMin = (now / 60_000 + 480) % 1440 // 北京时间分钟数
-      if (bjMin < 15 * 60 + 10) return
-      dailyRecordedDay = day
-      const symbols = [
-        ...new Set([...store.snapshot.watchlist.map((w) => w.symbol),
-          ...ETF_ROSTER.map((e) => e.symbol), ...INDEX_SYMBOLS]),
-      ]
-      for (const sym of symbols.slice(0, 60)) {
+  if (flags.recorder) {
+    // 盘中每 60s：自选+指数 的 5m/30m 最近 3 根已收盘 bar
+    const barTimer = setInterval(async () => {
+      const symbols = [...new Set([...store.snapshot.watchlist.map((w) => w.symbol), ...INDEX_SYMBOLS])]
+      for (const sym of symbols.slice(0, 30)) {
         try {
-          const bars = await engine.provider.bars(sym, '1d', 3, { keepForming: false })
-          if (Array.isArray(bars) && bars.length) recorder.bars(bars.map((b) => ({ ...b, symbol: sym })), '1d')
+          if (!engine.provider.inSession(sym)) continue
+          for (const period of ['5m', '30m']) {
+            const bars = await engine.provider.bars(sym, period, 3, { keepForming: false })
+            if (Array.isArray(bars) && bars.length) recorder.bars(bars.map((b) => ({ ...b, symbol: sym })), period)
+          }
         } catch { /* 单只失败跳过 */ }
       }
-      logger.info('[market-alert] recorder: daily 1d bars archived')
-    } catch (error) {
-      // 录制永不影响主流程（recorder 设计约束）；绝不向定时器外抛
-      logger.warn?.(`[market-alert] recorder daily tick failed: ${error?.message ?? error}`)
-    }
-  }, 10 * 60_000)
-  if (dailyBarTimer.unref) dailyBarTimer.unref()
-  ctx.effect(() => () => clearInterval(dailyBarTimer))
-  // 告警标签回填：每 30 分钟一轮，触发时刻 fwd 5/10/20 收益 + MAE/MFE
-  const labelTimer = setInterval(() => {
-    recorder.backfillLabels((sym, period, count) => engine.provider.bars(sym, period, count, { keepForming: false })).catch(() => {})
-  }, 30 * 60_000)
-  if (labelTimer.unref) labelTimer.unref()
-  ctx.effect(() => () => clearInterval(labelTimer))
+    }, BAR_RECORD_MS)
+    if (barTimer.unref) barTimer.unref()
+    ctx.effect(() => () => clearInterval(barTimer))
+    // 每日收盘后一次：自选+ETF 名册+指数 的日线最近 3 根（15:10 后首个 tick 触发，按日去重）
+    let dailyRecordedDay = null
+    const dailyBarTimer = setInterval(async () => {
+      try {
+        const now = Date.now()
+        const day = localDayOf(now)
+        if (dailyRecordedDay === day) return
+        const bjMin = (now / 60_000 + 480) % 1440 // 北京时间分钟数
+        if (bjMin < 15 * 60 + 10) return
+        dailyRecordedDay = day
+        const symbols = [
+          ...new Set([...store.snapshot.watchlist.map((w) => w.symbol),
+            ...ETF_ROSTER.map((e) => e.symbol), ...INDEX_SYMBOLS]),
+        ]
+        for (const sym of symbols.slice(0, 60)) {
+          try {
+            const bars = await engine.provider.bars(sym, '1d', 3, { keepForming: false })
+            if (Array.isArray(bars) && bars.length) recorder.bars(bars.map((b) => ({ ...b, symbol: sym })), '1d')
+          } catch { /* 单只失败跳过 */ }
+        }
+        logger.info('[market-alert] recorder: daily 1d bars archived')
+      } catch (error) {
+        // 录制永不影响主流程（recorder 设计约束）；绝不向定时器外抛
+        logger.warn?.(`[market-alert] recorder daily tick failed: ${error?.message ?? error}`)
+      }
+    }, 10 * 60_000)
+    if (dailyBarTimer.unref) dailyBarTimer.unref()
+    ctx.effect(() => () => clearInterval(dailyBarTimer))
+    // 告警标签回填：每 30 分钟一轮，触发时刻 fwd 5/10/20 收益 + MAE/MFE
+    const labelTimer = setInterval(() => {
+      recorder.backfillLabels((sym, period, count) => engine.provider.bars(sym, period, count, { keepForming: false })).catch(() => {})
+    }, 30 * 60_000)
+    if (labelTimer.unref) labelTimer.unref()
+    ctx.effect(() => () => clearInterval(labelTimer))
+  }
 
   // 启动即跑一轮：投递目录 / 过期规则清理不等到第一个 tick
   scanEnriched()
@@ -618,7 +688,7 @@ export function apply(ctx, config) {
 
   /** feed.arm：为事件关联的首只 ETF 建临时规则；同一事件重复 arm 返回已有规则。 */
   const armFeedEvent = (id) => {
-    const event = typeof store.feedEvent === 'function' ? store.feedEvent(id) : allFeedEvents().find((e) => e?.id === id)
+    const event = store.feedEvent(id)
     if (!event) throw new RpcError(`事件不存在：${id}`, 404)
     const existing = store.snapshot.rules.find((r) => r.eventId === id && !(Number(r.expiresAt) > 0 && Number(r.expiresAt) < Date.now()))
     if (existing) return { rule: ruleWithState(existing), reused: true }
@@ -649,555 +719,504 @@ export function apply(ctx, config) {
     return { rule: ruleWithState(rule), reused: false }
   }
 
+  // ---- RPC 路由表 ---------------------------------------------------------
+  // handler(payload) → 普通对象（自动包 ok:true 下发）、Response（原样下发）或抛 RpcError（按 status 回给前端）。
+  const needEnabled = (flag, label) => {
+    if (!flags[flag]) throw new RpcError(`${label}未启用（可在 cordis.patch.yml 配置里打开）`)
+  }
+  const routes = {
+    async state() {
+      const snapshot = store.snapshot
+      return {
+        dataDir: DATA_DIR,
+        maxRules: MAX_RULES,
+        watchlist: snapshot.watchlist,
+        rules: rulesView(),
+        events: snapshot.events,
+        settings: snapshot.settings ?? { webhookUrl: '', webhookEnabled: false },
+        groups: groupList(store),
+        feed: feedSummary(),
+        engine: {
+          running: engine.timer !== null,
+          cycle: engine.cycle,
+          lastRunAt: engine.lastRunAt,
+          lastError: engine.lastError,
+        },
+      }
+    },
+
+    async search(p) {
+      return { hits: await engine.provider.search(String(p.keyword ?? '').slice(0, 40)) }
+    },
+
+    // ---- 自选 -----------------------------------------------------------
+
+    async 'watch.add'(p) {
+      const symbol = cleanText(p.symbol, SYMBOL_MAX)
+      const norm = normalizeSymbol(symbol)
+      if (!norm) throw new RpcError(`无法识别的标的：${symbol}`)
+      let name = cleanText(p.name, NAME_MAX) || norm.symbol
+      try { name = cleanText(await engine.provider.quote(norm.symbol).name, NAME_MAX) || name } catch { /* 搜索失败不阻塞 */ }
+      const added = store.addWatch({
+        symbol: norm.symbol,
+        name,
+        market: norm.kind,
+        group: cleanText(p.group, GROUP_MAX) || DEFAULT_GROUP,
+      })
+      return { added, watchlist: store.snapshot.watchlist, groups: groupList(store) }
+    },
+
+    async 'watch.remove'(p) {
+      const symbol = String(p.symbol ?? '').trim()
+      const enabled = store.watchEnabledRuleCount(symbol)
+      if (enabled > 0 && p.confirm !== true) {
+        // needConfirm 语义：ok:false + 附加字段，必须原样下发，不走 RpcError 包装
+        return jsonResponse({ ok: false, needConfirm: true, error: `该标的存在 ${enabled} 条启用中的告警规则，删除将一并失效` }, 409)
+      }
+      if (enabled > 0) {
+        for (const rule of store.snapshot.rules.filter((r) => r.symbol === symbol)) store.deleteRule(rule.id)
+      }
+      store.removeWatch(symbol)
+      return { watchlist: store.snapshot.watchlist, groups: groupList(store) }
+    },
+
+    // payload { symbol, group }：改自选所属分组（空 → 默认），该标的下的规则分组同步
+    async 'watch.setGroup'(p) {
+      const symbol = String(p.symbol ?? '').trim()
+      const entry = watchOf(symbol)
+      if (!entry) throw new RpcError(`自选不存在：${symbol}`, 404)
+      entry.group = cleanText(p.group, GROUP_MAX) || DEFAULT_GROUP
+      for (const rule of store.snapshot.rules) {
+        if (rule.symbol === symbol) rule.group = entry.group
+      }
+      store.save()
+      return { symbol, group: entry.group, watchlist: store.snapshot.watchlist, groups: groupList(store) }
+    },
+
+    // ---- 规则 -----------------------------------------------------------
+
+    // payload { symbol, kind, threshold, period, name?, logic?, extra?, rsiPeriod?, maFast?, maSlow?, mode?, cooldownMin?, enabled?, group? }
+    async 'rule.add'(p) {
+      const rule = buildRule(p)
+      addRuleOr409(rule)
+      return { rule: ruleWithState(rule) }
+    },
+
+    // payload { id, ...要改的字段 }，未给出的字段保持不变
+    async 'rule.update'(p) {
+      const id = String(p.id ?? '')
+      const existing = findRule(id)
+      if (!existing) throw new RpcError(`规则不存在：${id}`, 404)
+
+      const { patch, baselineChanged } = computeRuleUpdatePatch(p, existing, store.snapshot.factors)
+      const rule = store.updateRule(id, patch)
+      // 条件变了就重置穿越基线，否则会用旧 kind / 旧周期的 prev 值误判
+      if (baselineChanged) {
+        store.mutateState(id, (s) => {
+          s.lastPrice = null
+          s.lastPct = null
+          // 换手率 / 量比的穿越基线同样作废，避免用旧标的的值误判
+          s.lastTurnover = null
+          s.lastVolumeRatio = null
+          s.lastBarT = null
+          s.phase = rule.enabled ? 'ARMED' : 'DISABLED'
+        })
+      }
+      return { rule: ruleWithState(rule), baselineReset: baselineChanged }
+    },
+
+    // payload { id } → { rule, state, summary }，供编辑弹窗回填
+    async 'rule.get'(p) {
+      const rule = findRule(String(p.id ?? ''))
+      if (!rule) throw new RpcError(`规则不存在：${String(p.id ?? '')}`, 404)
+      return { rule: ruleWithState(rule) }
+    },
+
+    // payload { ids: string[], enabled }：多选批量启停，忽略不存在的 id
+    async 'rule.toggleMany'(p) {
+      if (!Array.isArray(p.ids)) throw new RpcError('ids 必须是数组')
+      const ids = new Set(p.ids.slice(0, MAX_RULES).map(String))
+      if (p.enabled === undefined || p.enabled === null) throw new RpcError('缺少 enabled')
+      const enabled = Boolean(p.enabled)
+      const updated = setRulesEnabled(store.snapshot.rules.filter((r) => ids.has(r.id)), enabled)
+      return { updated, rules: rulesView(), groups: groupList(store) }
+    },
+
+    // payload { id, count? }：按 every + 冷却近似回放历史 K 线，返回命中统计
+    async 'rule.backtest'(p) {
+      const rule = findRule(String(p.id ?? ''))
+      if (!rule) throw new RpcError(`规则不存在：${String(p.id ?? '')}`, 404)
+      if (QUOTE_KINDS.includes(rule.kind)) {
+        throw new RpcError('快照类规则暂不支持回测', 400)
+      }
+      if (String(rule.kind).startsWith('factor_')) {
+        throw new RpcError('因子类规则暂不支持回测（因子序列需实时评估）', 400)
+      }
+      const count = Math.max(30, Math.min(2000, Number(p.count) || 600))
+      let bars
+      try {
+        bars = await engine.provider.bars(rule.symbol, rule.period, count, { keepForming: false })
+      } catch (error) {
+        throw new RpcError(`拉取历史 K 线失败：${error?.message || String(error)}`, 502)
+      }
+      return {
+        stats: backtestRule(rule, Array.isArray(bars) ? bars : []),
+        note: '回测为 every+冷却语义的近似，历史命中率不代表未来',
+      }
+    },
+
+    async 'rule.delete'(p) {
+      store.deleteRule(String(p.id ?? ''))
+      return { groups: groupList(store) }
+    },
+
+    // ---- 分组 -----------------------------------------------------------
+
+    // payload { group, enabled }：该分组下所有自选标的的规则批量启停
+    async 'group.toggle'(p) {
+      const group = cleanText(p.group, GROUP_MAX) || DEFAULT_GROUP
+      if (p.enabled === undefined || p.enabled === null) throw new RpcError('缺少 enabled')
+      const enabled = Boolean(p.enabled)
+      const symbols = new Set(
+        store.snapshot.watchlist.filter((w) => (w.group || DEFAULT_GROUP) === group).map((w) => w.symbol),
+      )
+      const updated = setRulesEnabled(store.snapshot.rules.filter((r) => symbols.has(r.symbol)), enabled)
+      return { group, symbols: symbols.size, updated, groups: groupList(store) }
+    },
+
+    // payload {} → [{ group, symbols, rules, enabledRules }]
+    async 'group.list'() {
+      return { groups: groupList(store) }
+    },
+
+    // ---- 告警事件 ---------------------------------------------------------
+
+    async 'event.ack'(p) {
+      store.ackEvent(String(p.id ?? ''))
+      return { events: store.snapshot.events }
+    },
+
+    async 'event.clear'() {
+      store.clearEvents()
+      return { events: [] }
+    },
+
+    // ---- 全局设置（webhook 推送） ------------------------------------------
+
+    async 'webhook.get'() {
+      const { webhookUrl = '', webhookEnabled = false } = store.snapshot.settings ?? {}
+      return { settings: { webhookUrl, webhookEnabled } }
+    },
+
+    // payload { url?, enabled? }：url 允许空串（清除）或 http(s):// 开头；enabled 可单独切换
+    async 'webhook.set'(p) {
+      const patch = {}
+      if (p.url !== undefined && p.url !== null) {
+        const url = String(p.url).trim()
+        if (url && !/^https?:\/\//i.test(url)) {
+          throw new RpcError('webhook 地址必须是 http(s):// 开头的 URL，或留空清除')
+        }
+        patch.webhookUrl = url
+      }
+      if (p.enabled !== undefined && p.enabled !== null) patch.webhookEnabled = Boolean(p.enabled)
+      const settings = store.setSettings(patch)
+      return { settings: { webhookUrl: settings.webhookUrl, webhookEnabled: settings.webhookEnabled } }
+    },
+
+    // ---- 行情 -----------------------------------------------------------
+
+    // 三大指数快照（腾讯源原生支持 sh/sz 前缀代码，批量一次请求）：
+    // payload {} → { indices: [{ symbol, name, price, changePercent }] }
+    async 'market.index'() {
+      const quotes = await engine.provider.quotes(INDEX_SYMBOLS)
+      return {
+        indices: quotes.map((q) => ({
+          symbol: q.symbol,
+          name: q.name,
+          price: q.price,
+          changePercent: q.changePercent,
+        })),
+      }
+    },
+
+    async trend(p) {
+      // 多周期多空判断：收盘价在 MA5/MA10/MA20 上方的根数
+      // score 3=多（全多头排列）、2=中性、0-1=空。结果缓存 60s，避免刷爆行情源。
+      const symbols = (Array.isArray(p.symbols) ? p.symbols : []).map((s) => String(s).trim()).filter(Boolean).slice(0, 100)
+      if (!symbols.length) return { trend: {} }
+      const PERIODS_TREND = ['5m', '15m', '30m', '60m', '1d', '1w', '1M']
+      const nowMs = Date.now()
+      const cached = trendCache.get(symbols)
+      if (cached && nowMs - cached.at < 60_000) return { trend: cached.value }
+      const out = {}
+      for (const symbol of symbols) {
+        out[symbol] = {}
+        for (const period of PERIODS_TREND) {
+          try {
+            const bars = await engine.provider.bars(symbol, period, 80)
+            if (!Array.isArray(bars) || bars.length < 25) { out[symbol][period] = null; continue }
+            const closes = bars.map((b) => b.c)
+            const last = closes[closes.length - 1]
+            const ma5 = sma(closes, 5)
+            const ma10 = sma(closes, 10)
+            const ma20 = sma(closes, 20)
+            const lastOf = (arr) => arr[arr.length - 1]
+            let score = 0
+            for (const ma of [lastOf(ma5), lastOf(ma10), lastOf(ma20)]) {
+              if (Number.isFinite(ma) && last > ma) score += 1
+            }
+            out[symbol][period] = { score, dir: score >= 3 ? 'up' : score <= 1 ? 'down' : 'flat' }
+          } catch { out[symbol][period] = null }
+        }
+      }
+      trendCache.set(symbols, { at: nowMs, value: out })
+      return { trend: out }
+    },
+
+    // ---- 因子库 -----------------------------------------------------------
+
+    // payload {} → { factors: FactorDef[] }
+    async 'factor.list'() {
+      needEnabled('factors', '因子库')
+      return { factors: store.snapshot.factors }
+    },
+
+    // payload {} → { categories: {cat: {label_zh, functions:[...]}} }
+    async 'factor.functions'() {
+      needEnabled('factors', '因子库')
+      const categories = {}
+      for (const f of FUNCTION_REGISTRY) {
+        if (!categories[f.cat]) categories[f.cat] = { label_zh: CAT_ZH[f.cat] ?? f.cat, functions: [] }
+        categories[f.cat].functions.push({ name: f.name, signature: f.sig, description: f.desc, example: f.example })
+      }
+      return { categories }
+    },
+
+    // payload { expression } → { ok, error }
+    async 'factor.validate'(p) {
+      needEnabled('factors', '因子库')
+      return { ...validateExpression(String(p.expression ?? '')) }
+    },
+
+    // payload { name, expression, description?, category? } → { factor }
+    async 'factor.add'(p) {
+      needEnabled('factors', '因子库')
+      const name = String(p.name ?? '').trim().toUpperCase()
+      if (!/^[A-Z][A-Z0-9_]{1,31}$/.test(name)) {
+        throw new RpcError('因子名需为 2-32 位大写字母/数字/下划线，字母开头')
+      }
+      const expression = String(p.expression ?? '').trim()
+      const check = validateExpression(expression)
+      if (!check.ok) throw new RpcError(`表达式无效：${check.error}`)
+      const factor = store.addFactor({
+        name,
+        expression,
+        description: String(p.description ?? '').trim().slice(0, 120) || '自定义因子',
+        category: ['momentum', 'trend', 'volatility', 'volume', 'statistical', 'composite'].includes(p.category) ? p.category : 'composite',
+        range: '',
+        source: 'user',
+      })
+      return { factor }
+    },
+
+    // payload { id } → {}
+    async 'factor.delete'(p) {
+      needEnabled('factors', '因子库')
+      store.deleteFactor(String(p.id ?? ''))
+      return {}
+    },
+
+    // payload { id, active } → {}
+    async 'factor.setActive'(p) {
+      needEnabled('factors', '因子库')
+      store.setFactorActive(String(p.id ?? ''), Boolean(p.active))
+      return {}
+    },
+
+    // payload { symbol, period? } → { values: {name: {last, series, factor}} }
+    async 'factor.values'(p) {
+      needEnabled('factors', '因子库')
+      const symbol = String(p.symbol ?? '').trim()
+      const period = String(p.period ?? '15m')
+      if (!normalizeSymbol(symbol)) throw new RpcError(`无法识别的标的：${symbol}`)
+      const cacheKey = `${symbol}|${period}`
+      if (factorValuesCache.key === cacheKey && Date.now() - factorValuesCache.at < 60_000) {
+        return factorValuesCache.value
+      }
+      const bars = await engine.provider.bars(symbol, period, 300)
+      const values = {}
+      const horizon = ADAPTIVE_HORIZON[period] ?? 5
+      const close = bars.map((b) => b.c)
+      for (const factor of store.snapshot.factors) {
+        if (!factor.active) continue
+        try {
+          const series = evaluateExpression(factor.expression, bars)
+          const last = series[series.length - 1]
+          const eff = computeEffectiveness(series, close, horizon)
+          values[factor.name] = {
+            last: Number.isFinite(last) ? last : null,
+            series: series.slice(-60).map((v) => (Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : null)),
+            full: series.map((v) => (Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : null)),
+            eff,
+            category: factor.category,
+            description: factor.description,
+            source: factor.source,
+            factorId: factor.id,
+          }
+        } catch (error) {
+          values[factor.name] = { last: null, series: [], error: String(error.message ?? error), category: factor.category, source: factor.source, factorId: factor.id }
+        }
+      }
+      const payload = { values, barCount: bars.length, lastBarT: bars[bars.length - 1]?.t ?? null, horizon }
+      factorValuesCache.at = Date.now()
+      factorValuesCache.key = cacheKey
+      factorValuesCache.value = payload
+      return payload
+    },
+
+    // payload { symbols: [], period? } → 因子雷达矩阵：
+    // rows: [{ symbol, values: { 因子名: { last, pct, dir, ic } } }]
+    // pct = 当前值在自身序列里的分位（0-1）；dir = 该因子在该标的的 IC 方向（+1/-1）
+    // score = dir × (pct×2−1) ∈ [-1,1]，>0 看多 <0 看空（按 IC 方向解释）
+    async 'factor.matrix'(p) {
+      needEnabled('factors', '因子库')
+      const mPeriod = String(p.period ?? '60m')
+      if (!PERIODS_ALLOWED.has(mPeriod)) throw new RpcError(`不支持的周期：${mPeriod}`)
+      const symbols = (Array.isArray(p.symbols) ? p.symbols : [])
+        .map((s) => String(s ?? '').trim()).filter(Boolean).slice(0, 12)
+      if (!symbols.length) throw new RpcError('symbols 不能为空')
+      const cacheKey = `matrix|${mPeriod}|${symbols.join(',')}`
+      if (factorValuesCache.key === cacheKey && Date.now() - factorValuesCache.at < 60_000) {
+        return factorValuesCache.value
+      }
+      const factors = store.snapshot.factors.filter((f) => f.active)
+      const horizon = ADAPTIVE_HORIZON[mPeriod] ?? 5
+      const rows = []
+      for (const sym of symbols) {
+        const norm = normalizeSymbol(sym)
+        if (!norm) { rows.push({ symbol: sym, error: '代码无法识别' }); continue }
+        let bars
+        try {
+          bars = await engine.provider.bars(norm.symbol, mPeriod, 300)
+        } catch (e) { rows.push({ symbol: norm.symbol, error: String(e.message || e) }); continue }
+        const close = bars.map((b) => b.c)
+        const values = {}
+        for (const factor of factors) {
+          try {
+            const series = evaluateExpression(factor.expression, bars)
+            if (!Array.isArray(series)) continue
+            const finite = series.filter((v) => Number.isFinite(v))
+            if (finite.length < 60) continue
+            const last = series[series.length - 1]
+            if (!Number.isFinite(last)) continue
+            const below = finite.reduce((s, v) => s + (v < last ? 1 : 0), 0)
+            const pct = finite.length > 1 ? below / (finite.length - 1) : 0.5
+            let dir = 0
+            let ic = null
+            try {
+              const eff = computeEffectiveness(series, close, horizon)
+              if (eff && Number.isFinite(eff.ic)) { ic = eff.ic; dir = eff.ic >= 0 ? 1 : -1 }
+            } catch { /* 有效性缺失时 dir=0，格子只显示数值不判色 */ }
+            values[factor.name] = {
+              last: Math.round(last * 1e4) / 1e4,
+              pct: Math.round(pct * 100) / 100,
+              dir,
+              ic,
+            }
+          } catch { /* 单因子失败跳过 */ }
+        }
+        rows.push({ symbol: norm.symbol, values })
+      }
+      const value = { period: mPeriod, factors: factors.map((f) => ({ name: f.name, category: f.category })), rows }
+      factorValuesCache.key = cacheKey
+      factorValuesCache.at = Date.now()
+      factorValuesCache.value = value
+      return value
+    },
+
+    async bars(p) {
+      const symbol = String(p.symbol ?? '').trim()
+      const period = String(p.period ?? '15m')
+      const count = Math.max(30, Math.min(500, Number(p.count) || 180))
+      if (!normalizeSymbol(symbol)) throw new RpcError(`无法识别的标的：${symbol}`)
+      const bars = await engine.provider.bars(symbol, period, count, { keepForming: true })
+      let quote = null
+      try { quote = await engine.provider.quote(symbol) } catch { /* 快照失败不影响 K 线 */ }
+      return { symbol, period, bars, quote }
+    },
+
+    async quotes(p) {
+      return { quotes: await engine.snapshotFor((Array.isArray(p.symbols) ? p.symbols : []).slice(0, 100)) }
+    },
+
+    // ---- 事件驱动（contract §7） -------------------------------------------
+
+    // payload { limit?=50, enrichedOnly? } → { events, unenriched }
+    async 'feed.latest'(p) {
+      needEnabled('feed', '事件流')
+      const limit = Math.max(1, Math.min(500, Number(p.limit) || 50))
+      const enrichedOnly = Boolean(p.enrichedOnly)
+      const events = store.listEvents({ limit, enrichedOnly })
+      return { events, unenriched: feedSummary().unenriched }
+    },
+
+    // payload { id } → { rule, reused }；事件无 → 404；未关联 ETF → 400
+    async 'feed.arm'(p) {
+      needEnabled('feed', '事件流')
+      const id = String(p.id ?? '')
+      if (!id) throw new RpcError('缺少事件 id')
+      const { rule, reused } = armFeedEvent(id)
+      return { rule, reused, groups: groupList(store) }
+    },
+
+    async 'etf.roster'() {
+      needEnabled('feed', '事件流')
+      return { roster: ETF_ROSTER }
+    },
+
+    // payload { symbol } → flow（单只 ETF 资金流）
+    async 'etf.flow'(p) {
+      needEnabled('feed', '事件流')
+      const symbol = String(p.symbol ?? '').trim()
+      if (!symbol) throw new RpcError('缺少 symbol')
+      let flow
+      try {
+        flow = await etfFlowProvider.flow(symbol)
+      } catch (error) {
+        throw new RpcError(`拉取 ETF 资金流失败：${error?.message || String(error)}`, 502)
+      }
+      return { symbol, flow }
+    },
+
+    // payload {} → { heat: [{ symbol, name, sector, todayMainNet, pct, mentions }] }，并发 6
+    async 'etf.heat'() {
+      needEnabled('feed', '事件流')
+      return { heat: await etfHeatCached(), at: Date.now() }
+    },
+
+    async 'recorder.status'() {
+      return { status: recorder.status() }
+    },
+  }
+
   ctx.inject(['connection'], (connectionCtx) => {
     connectionCtx.connection.fetch.register({
       path: ROUTE,
       methods: ['POST'],
       requestBody: 'buffered',
       async fetch(request) {
-        const send = (value, status = 200) => new Response(JSON.stringify(value), {
-          status,
-          headers: { 'content-type': 'application/json; charset=utf-8' },
-        })
         let body
-        try { body = await request.json() } catch { return send({ ok: false, error: 'invalid JSON body' }, 400) }
+        try { body = await request.json() } catch { return jsonResponse({ ok: false, error: 'invalid JSON body' }, 400) }
         const method = String(body?.method ?? '')
-        const p = body?.payload ?? {}
+        const handler = routes[method]
+        if (!handler) return jsonResponse({ ok: false, error: `unknown method: ${method}` }, 404)
         try {
-          if (method === 'state') {
-            const snapshot = store.snapshot
-            return send({
-              ok: true,
-              dataDir: DATA_DIR,
-              maxRules: MAX_RULES,
-              watchlist: snapshot.watchlist,
-              rules: rulesView(),
-              events: snapshot.events,
-              settings: snapshot.settings ?? { webhookUrl: '', webhookEnabled: false },
-              groups: groupList(store),
-              feed: feedSummary(),
-              engine: {
-                running: engine.timer !== null,
-                cycle: engine.cycle,
-                lastRunAt: engine.lastRunAt,
-                lastError: engine.lastError,
-              },
-            })
-          }
-
-          if (method === 'search') {
-            const hits = await engine.provider.search(String(p.keyword ?? '').slice(0, 40))
-            return send({ ok: true, hits })
-          }
-
-          // ---- 自选 ---------------------------------------------------------
-
-          if (method === 'watch.add') {
-            const symbol = cleanText(p.symbol, SYMBOL_MAX)
-            const norm = normalizeSymbol(symbol)
-            if (!norm) return send({ ok: false, error: `无法识别的标的：${symbol}` }, 400)
-            let name = cleanText(p.name, NAME_MAX) || norm.symbol
-            try { name = cleanText(await engine.provider.quote(norm.symbol).name, NAME_MAX) || name } catch { /* 搜索失败不阻塞 */ }
-            const added = store.addWatch({
-              symbol: norm.symbol,
-              name,
-              market: norm.kind,
-              group: cleanText(p.group, GROUP_MAX) || DEFAULT_GROUP,
-            })
-            return send({ ok: true, added, watchlist: store.snapshot.watchlist, groups: groupList(store) })
-          }
-
-          if (method === 'watch.remove') {
-            const symbol = String(p.symbol ?? '').trim()
-            const enabled = store.watchEnabledRuleCount(symbol)
-            if (enabled > 0 && p.confirm !== true) {
-              return send({ ok: false, needConfirm: true, error: `该标的存在 ${enabled} 条启用中的告警规则，删除将一并失效` }, 409)
-            }
-            if (enabled > 0) {
-              for (const rule of store.snapshot.rules.filter((r) => r.symbol === symbol)) store.deleteRule(rule.id)
-            }
-            store.removeWatch(symbol)
-            return send({ ok: true, watchlist: store.snapshot.watchlist, groups: groupList(store) })
-          }
-
-          // payload { symbol, group }：改自选所属分组（空 → 默认），该标的下的规则分组同步
-          if (method === 'watch.setGroup') {
-            const symbol = String(p.symbol ?? '').trim()
-            const entry = watchOf(symbol)
-            if (!entry) throw new RpcError(`自选不存在：${symbol}`, 404)
-            entry.group = cleanText(p.group, GROUP_MAX) || DEFAULT_GROUP
-            for (const rule of store.snapshot.rules) {
-              if (rule.symbol === symbol) rule.group = entry.group
-            }
-            store.save()
-            return send({ ok: true, symbol, group: entry.group, watchlist: store.snapshot.watchlist, groups: groupList(store) })
-          }
-
-          // ---- 规则 ---------------------------------------------------------
-
-          // payload { symbol, kind, threshold, period, name?, logic?, extra?, rsiPeriod?, maFast?, maSlow?, mode?, cooldownMin?, enabled?, group? }
-          if (method === 'rule.add') {
-            const rule = buildRule(p)
-            try { store.addRule(rule) } catch (error) { throw new RpcError(error?.message || String(error), 409) }
-            return send({ ok: true, rule: ruleWithState(rule) })
-          }
-
-          // payload { id, ...要改的字段 }，未给出的字段保持不变
-          if (method === 'rule.update') {
-            const id = String(p.id ?? '')
-            const existing = findRule(id)
-            if (!existing) throw new RpcError(`规则不存在：${id}`, 404)
-
-            const patch = {}
-            if (p.symbol !== undefined) {
-              const norm = normalizeSymbol(cleanText(p.symbol, SYMBOL_MAX))
-              if (!norm) throw new RpcError(`无法识别的标的：${String(p.symbol)}`)
-              patch.symbol = norm.symbol
-            }
-            if (p.name !== undefined) patch.name = cleanText(p.name, NAME_MAX) || patch.symbol || existing.symbol
-            if (p.kind !== undefined) { patch.kind = String(p.kind); assertKind(patch.kind) }
-            if (p.factor !== undefined) {
-              const factorName = cleanText(p.factor, 64).toUpperCase()
-              if ((patch.kind ?? existing.kind).startsWith('factor_')) {
-                if (!store.snapshot.factors.some((fd) => fd.name === factorName)) {
-                  throw new RpcError(`因子不存在：${factorName}（请在因子库中先创建）`)
-                }
-                patch.factor = factorName
-              }
-            }
-            if (p.period !== undefined) { patch.period = String(p.period); assertPeriod(patch.period) }
-            if (p.threshold !== undefined) patch.threshold = toThreshold(p.threshold, '')
-            if (p.logic !== undefined) patch.logic = assertLogic(p.logic)
-            if (p.mode !== undefined) patch.mode = p.mode === 'every' ? 'every' : 'once'
-            if (p.cooldownMin !== undefined) patch.cooldownMin = Math.max(1, Math.min(1440, Number(p.cooldownMin) || 5))
-            if (p.enabled !== undefined) patch.enabled = Boolean(p.enabled)
-            if (p.minCross !== undefined) {
-              const mc = normalizeMinCross(p.minCross)
-              if (mc !== undefined) patch.minCross = mc
-            }
-            Object.assign(patch, normalizeParams(p))
-
-            // 改周期而未带 extra：附加条件整体跟随新周期（条件组共用一个周期）
-            const basePeriod = patch.period ?? existing.period ?? DEFAULT_PERIOD
-            if (p.extra !== undefined) {
-              patch.extra = normalizeExtra(p.extra, basePeriod)
-            } else if (patch.period !== undefined && Array.isArray(existing.extra) && existing.extra.length) {
-              patch.extra = existing.extra.map((cond) => ({ ...cond, period: patch.period }))
-            }
-
-            const merged = { ...existing, ...patch }
-            if (needsThreshold(merged.kind)
-              && (merged.threshold === null || merged.threshold === undefined || merged.threshold === '' || !Number.isFinite(Number(merged.threshold)))) {
-              throw new RpcError('该规则类型需要阈值，请填写数字')
-            }
-            const baselineChanged = merged.symbol !== existing.symbol
-              || merged.kind !== existing.kind
-              || merged.period !== existing.period
-              || (merged.logic ?? 'AND') !== (existing.logic ?? 'AND')
-              || extraKey(merged.extra) !== extraKey(existing.extra)
-
-            const rule = store.updateRule(id, patch)
-            // 条件变了就重置穿越基线，否则会用旧 kind / 旧周期的 prev 值误判
-            if (baselineChanged) {
-              store.mutateState(id, (s) => {
-                s.lastPrice = null
-                s.lastPct = null
-                // 换手率 / 量比的穿越基线同样作废，避免用旧标的的值误判
-                s.lastTurnover = null
-                s.lastVolumeRatio = null
-                s.lastBarT = null
-                s.phase = rule.enabled ? 'ARMED' : 'DISABLED'
-              })
-            }
-            return send({ ok: true, rule: ruleWithState(rule), baselineReset: baselineChanged })
-          }
-
-          // payload { id } → { rule, state, summary }，供编辑弹窗回填
-          if (method === 'rule.get') {
-            const rule = findRule(String(p.id ?? ''))
-            if (!rule) throw new RpcError(`规则不存在：${String(p.id ?? '')}`, 404)
-            return send({ ok: true, rule: ruleWithState(rule) })
-          }
-
-          // payload { ids: string[], enabled }：多选批量启停，忽略不存在的 id
-          if (method === 'rule.toggleMany') {
-            if (!Array.isArray(p.ids)) throw new RpcError('ids 必须是数组')
-            const ids = new Set(p.ids.slice(0, MAX_RULES).map(String))
-            if (p.enabled === undefined || p.enabled === null) throw new RpcError('缺少 enabled')
-            const enabled = Boolean(p.enabled)
-            const updated = setRulesEnabled(store.snapshot.rules.filter((r) => ids.has(r.id)), enabled)
-            return send({ ok: true, updated, rules: rulesView(), groups: groupList(store) })
-          }
-
-          // payload { id, count? }：按 every + 冷却近似回放历史 K 线，返回命中统计
-          if (method === 'rule.backtest') {
-            const rule = findRule(String(p.id ?? ''))
-            if (!rule) throw new RpcError(`规则不存在：${String(p.id ?? '')}`, 404)
-            if (QUOTE_KINDS.includes(rule.kind)) {
-              throw new RpcError('快照类规则暂不支持回测', 400)
-            }
-            if (String(rule.kind).startsWith('factor_')) {
-              throw new RpcError('因子类规则暂不支持回测（因子序列需实时评估）', 400)
-            }
-            const count = Math.max(30, Math.min(2000, Number(p.count) || 600))
-            let bars
-            try {
-              bars = await engine.provider.bars(rule.symbol, rule.period, count, { keepForming: false })
-            } catch (error) {
-              throw new RpcError(`拉取历史 K 线失败：${error?.message || String(error)}`, 502)
-            }
-            const stats = backtestRule(rule, Array.isArray(bars) ? bars : [])
-            return send({
-              ok: true,
-              stats,
-              note: '回测为 every+冷却语义的近似，历史命中率不代表未来',
-            })
-          }
-
-          if (method === 'rule.delete') {
-            store.deleteRule(String(p.id ?? ''))
-            return send({ ok: true, groups: groupList(store) })
-          }
-
-          // ---- 分组 ---------------------------------------------------------
-
-          // payload { group, enabled }：该分组下所有自选标的的规则批量启停
-          if (method === 'group.toggle') {
-            const group = cleanText(p.group, GROUP_MAX) || DEFAULT_GROUP
-            if (p.enabled === undefined || p.enabled === null) throw new RpcError('缺少 enabled')
-            const enabled = Boolean(p.enabled)
-            const symbols = new Set(
-              store.snapshot.watchlist.filter((w) => (w.group || DEFAULT_GROUP) === group).map((w) => w.symbol),
-            )
-            const updated = setRulesEnabled(store.snapshot.rules.filter((r) => symbols.has(r.symbol)), enabled)
-            return send({ ok: true, group, symbols: symbols.size, updated, groups: groupList(store) })
-          }
-
-          // payload {} → [{ group, symbols, rules, enabledRules }]
-          if (method === 'group.list') {
-            return send({ ok: true, groups: groupList(store) })
-          }
-
-          // ---- 告警事件 -------------------------------------------------------
-
-          if (method === 'event.ack') {
-            const saved = store.ackEvent(String(p.id ?? ''))
-            return send({ ok: true, events: store.snapshot.events })
-          }
-
-          if (method === 'event.clear') {
-            store.clearEvents()
-            return send({ ok: true, events: [] })
-          }
-
-          // ---- 全局设置（webhook 推送，task-5） ---------------------------------
-
-          if (method === 'webhook.get') {
-            const { webhookUrl = '', webhookEnabled = false } = store.snapshot.settings ?? {}
-            return send({ ok: true, settings: { webhookUrl, webhookEnabled } })
-          }
-
-          // payload { url?, enabled? }：url 允许空串（清除）或 http(s):// 开头；enabled 可单独切换
-          if (method === 'webhook.set') {
-            const patch = {}
-            if (p.url !== undefined && p.url !== null) {
-              const url = String(p.url).trim()
-              if (url && !/^https?:\/\//i.test(url)) {
-                throw new RpcError('webhook 地址必须是 http(s):// 开头的 URL，或留空清除')
-              }
-              patch.webhookUrl = url
-            }
-            if (p.enabled !== undefined && p.enabled !== null) patch.webhookEnabled = Boolean(p.enabled)
-            const settings = store.setSettings(patch)
-            return send({
-              ok: true,
-              settings: { webhookUrl: settings.webhookUrl, webhookEnabled: settings.webhookEnabled },
-            })
-          }
-
-          // ---- 行情 -----------------------------------------------------------
-
-          // 三大指数快照（腾讯源原生支持 sh/sz 前缀代码，批量一次请求）：
-          // payload {} → { indices: [{ symbol, name, price, changePercent }] }
-          if (method === 'market.index') {
-            const INDEX_SYMBOLS = ['sh000001', 'sz399001', 'sz399006']
-            const quotes = await engine.provider.quotes(INDEX_SYMBOLS)
-            const indices = quotes.map((q) => ({
-              symbol: q.symbol,
-              name: q.name,
-              price: q.price,
-              changePercent: q.changePercent,
-            }))
-            return send({ ok: true, indices })
-          }
-
-          if (method === 'trend') {
-            // 多周期多空判断：收盘价在 MA5/MA10/MA20 上方的根数
-            // score 3=多（全多头排列）、2=中性、0-1=空。结果缓存 60s，避免刷爆行情源。
-            const symbols = (Array.isArray(p.symbols) ? p.symbols : []).map((s) => String(s).trim()).filter(Boolean).slice(0, 100)
-            if (!symbols.length) return send({ ok: true, trend: {} })
-            const PERIODS_TREND = ['5m', '15m', '30m', '60m', '1d', '1w', '1M']
-            const nowMs = Date.now()
-            const cached = trendCache.get(symbols)
-            if (cached && nowMs - cached.at < 60_000) return send({ ok: true, trend: cached.value })
-            const out = {}
-            for (const symbol of symbols) {
-              out[symbol] = {}
-              for (const period of PERIODS_TREND) {
-                try {
-                  const bars = await engine.provider.bars(symbol, period, 80)
-                  if (!Array.isArray(bars) || bars.length < 25) { out[symbol][period] = null; continue }
-                  const closes = bars.map((b) => b.c)
-                  const last = closes[closes.length - 1]
-                  const ma5 = sma(closes, 5)
-                  const ma10 = sma(closes, 10)
-                  const ma20 = sma(closes, 20)
-                  const lastOf = (arr) => arr[arr.length - 1]
-                  let score = 0
-                  for (const ma of [lastOf(ma5), lastOf(ma10), lastOf(ma20)]) {
-                    if (Number.isFinite(ma) && last > ma) score += 1
-                  }
-                  out[symbol][period] = { score, dir: score >= 3 ? 'up' : score <= 1 ? 'down' : 'flat' }
-                } catch { out[symbol][period] = null }
-              }
-            }
-            trendCache.set(symbols, { at: nowMs, value: out })
-            return send({ ok: true, trend: out })
-          }
-
-          // ---- 因子库 ---------------------------------------------------------
-
-          // payload {} → { factors: FactorDef[] }
-          if (method === 'factor.list') {
-            return send({ ok: true, factors: store.snapshot.factors })
-          }
-
-          // payload {} → { categories: {cat: {label_zh, functions:[...]}} }
-          if (method === 'factor.functions') {
-            const categories = {}
-            for (const f of FUNCTION_REGISTRY) {
-              if (!categories[f.cat]) categories[f.cat] = { label_zh: CAT_ZH[f.cat] ?? f.cat, functions: [] }
-              categories[f.cat].functions.push({ name: f.name, signature: f.sig, description: f.desc, example: f.example })
-            }
-            return send({ ok: true, categories })
-          }
-
-          // payload { expression } → { ok, error }
-          if (method === 'factor.validate') {
-            return send({ ok: true, ...validateExpression(String(p.expression ?? '')) })
-          }
-
-          // payload { name, expression, description?, category? } → { factor }
-          if (method === 'factor.add') {
-            const name = String(p.name ?? '').trim().toUpperCase()
-            if (!/^[A-Z][A-Z0-9_]{1,31}$/.test(name)) {
-              return send({ ok: false, error: '因子名需为 2-32 位大写字母/数字/下划线，字母开头' }, 400)
-            }
-            const expression = String(p.expression ?? '').trim()
-            const check = validateExpression(expression)
-            if (!check.ok) return send({ ok: false, error: `表达式无效：${check.error}` }, 400)
-            const factor = store.addFactor({
-              name,
-              expression,
-              description: String(p.description ?? '').trim().slice(0, 120) || '自定义因子',
-              category: ['momentum', 'trend', 'volatility', 'volume', 'statistical', 'composite'].includes(p.category) ? p.category : 'composite',
-              range: '',
-              source: 'user',
-            })
-            return send({ ok: true, factor })
-          }
-
-          // payload { id } → {}
-          if (method === 'factor.delete') {
-            store.deleteFactor(String(p.id ?? ''))
-            return send({ ok: true })
-          }
-
-          // payload { id, active } → {}
-          if (method === 'factor.setActive') {
-            store.setFactorActive(String(p.id ?? ''), Boolean(p.active))
-            return send({ ok: true })
-          }
-
-          // payload { symbol, period? } → { values: {name: {last, series, factor}} }
-          if (method === 'factor.values') {
-            const symbol = String(p.symbol ?? '').trim()
-            const period = String(p.period ?? '15m')
-            if (!normalizeSymbol(symbol)) return send({ ok: false, error: `无法识别的标的：${symbol}` }, 400)
-            const cacheKey = `${symbol}|${period}`
-            if (factorValuesCache.key === cacheKey && Date.now() - factorValuesCache.at < 60_000) {
-            return send({ ok: true, ...factorValuesCache.value })
-          }
-            const bars = await engine.provider.bars(symbol, period, 300)
-            const fields = {
-              open: bars.map((b) => b.o),
-              high: bars.map((b) => b.h),
-              low: bars.map((b) => b.l),
-              close: bars.map((b) => b.c),
-              volume: bars.map((b) => b.v ?? 0),
-            }
-            const values = {}
-            const horizon = ADAPTIVE_HORIZON[period] ?? 5
-            const close = bars.map((b) => b.c)
-            for (const factor of store.snapshot.factors) {
-              if (!factor.active) continue
-              try {
-                const series = evaluateExpression(factor.expression, bars)
-                const last = series[series.length - 1]
-                const eff = computeEffectiveness(series, close, horizon)
-                values[factor.name] = {
-                  last: Number.isFinite(last) ? last : null,
-                  series: series.slice(-60).map((v) => (Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : null)),
-                  full: series.map((v) => (Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : null)),
-                  eff,
-                  category: factor.category,
-                  description: factor.description,
-                  source: factor.source,
-                  factorId: factor.id,
-                }
-              } catch (error) {
-                values[factor.name] = { last: null, series: [], error: String(error.message ?? error), category: factor.category, source: factor.source, factorId: factor.id }
-              }
-            }
-            const payload = { values, barCount: bars.length, lastBarT: bars[bars.length - 1]?.t ?? null, horizon }
-            factorValuesCache.at = Date.now()
-            factorValuesCache.key = cacheKey
-            factorValuesCache.value = payload
-            return send({ ok: true, ...payload })
-          }
-
-          // payload { symbols: [], period? } → 因子雷达矩阵：
-          // rows: [{ symbol, values: { 因子名: { last, pct, dir, ic } } }]
-          // pct = 当前值在自身序列里的分位（0-1）；dir = 该因子在该标的的 IC 方向（+1/-1）
-          // score = dir × (pct×2−1) ∈ [-1,1]，>0 看多 <0 看空（按 IC 方向解释）
-          if (method === 'factor.matrix') {
-            const mPeriod = String(p.period ?? '60m')
-            if (!PERIODS_ALLOWED.has(mPeriod)) return send({ ok: false, error: `不支持的周期：${mPeriod}` }, 400)
-            const symbols = (Array.isArray(p.symbols) ? p.symbols : [])
-              .map((s) => String(s ?? '').trim()).filter(Boolean).slice(0, 12)
-            if (!symbols.length) return send({ ok: false, error: 'symbols 不能为空' }, 400)
-            const cacheKey = `matrix|${mPeriod}|${symbols.join(',')}`
-            if (factorValuesCache.key === cacheKey && Date.now() - factorValuesCache.at < 60_000) {
-              return send({ ok: true, ...factorValuesCache.value })
-            }
-            const factors = store.snapshot.factors.filter((f) => f.active)
-            const horizon = ADAPTIVE_HORIZON[mPeriod] ?? 5
-            const rows = []
-            for (const sym of symbols) {
-              const norm = normalizeSymbol(sym)
-              if (!norm) { rows.push({ symbol: sym, error: '代码无法识别' }); continue }
-              let bars
-              try {
-                bars = await engine.provider.bars(norm.symbol, mPeriod, 300)
-              } catch (e) { rows.push({ symbol: norm.symbol, error: String(e.message || e) }); continue }
-              const fields = {
-                open: bars.map((b) => b.o),
-                high: bars.map((b) => b.h),
-                low: bars.map((b) => b.l),
-                close: bars.map((b) => b.c),
-                volume: bars.map((b) => b.v ?? 0),
-              }
-              const close = bars.map((b) => b.c)
-              const values = {}
-              for (const factor of factors) {
-                try {
-                  const series = evaluateExpression(factor.expression, bars)
-                  if (!Array.isArray(series)) continue
-                  const finite = series.filter((v) => Number.isFinite(v))
-                  if (finite.length < 60) continue
-                  const last = series[series.length - 1]
-                  if (!Number.isFinite(last)) continue
-                  const below = finite.reduce((s, v) => s + (v < last ? 1 : 0), 0)
-                  const pct = finite.length > 1 ? below / (finite.length - 1) : 0.5
-                  let dir = 0
-                  let ic = null
-                  try {
-                    const eff = computeEffectiveness(series, close, horizon)
-                    if (eff && Number.isFinite(eff.ic)) { ic = eff.ic; dir = eff.ic >= 0 ? 1 : -1 }
-                  } catch { /* 有效性缺失时 dir=0，格子只显示数值不判色 */ }
-                  values[factor.name] = {
-                    last: Math.round(last * 1e4) / 1e4,
-                    pct: Math.round(pct * 100) / 100,
-                    dir,
-                    ic,
-                  }
-                } catch { /* 单因子失败跳过 */ }
-              }
-              rows.push({ symbol: norm.symbol, values })
-            }
-            const value = { period: mPeriod, factors: factors.map((f) => ({ name: f.name, category: f.category })), rows }
-            factorValuesCache.key = cacheKey
-            factorValuesCache.at = Date.now()
-            factorValuesCache.value = value
-            return send({ ok: true, ...value })
-          }
-
-          if (method === 'bars') {
-            const symbol = String(p.symbol ?? '').trim()
-            const period = String(p.period ?? '15m')
-            const count = Math.max(30, Math.min(500, Number(p.count) || 180))
-            if (!normalizeSymbol(symbol)) return send({ ok: false, error: `无法识别的标的：${symbol}` }, 400)
-            const bars = await engine.provider.bars(symbol, period, count, { keepForming: true })
-            let quote = null
-            try { quote = await engine.provider.quote(symbol) } catch { /* 快照失败不影响 K 线 */ }
-            return send({ ok: true, symbol, period, bars, quote })
-          }
-
-          if (method === 'quotes') {
-            const quotes = await engine.snapshotFor((Array.isArray(p.symbols) ? p.symbols : []).slice(0, 100))
-            return send({ ok: true, quotes })
-          }
-
-          // ---- 事件驱动（contract §7） ---------------------------------------
-
-          // payload { limit?=50, enrichedOnly? } → { events, unenriched }
-          if (method === 'feed.latest') {
-            const limit = Math.max(1, Math.min(500, Number(p.limit) || 50))
-            const enrichedOnly = Boolean(p.enrichedOnly)
-            const events = feedCall('listEvents', [], { limit, enrichedOnly })
-            return send({ ok: true, events, unenriched: feedSummary().unenriched })
-          }
-
-          // payload { id } → { rule, reused }；事件无 → 404；未关联 ETF → 400
-          if (method === 'feed.arm') {
-            const id = String(p.id ?? '')
-            if (!id) throw new RpcError('缺少事件 id')
-            const { rule, reused } = armFeedEvent(id)
-            return send({ ok: true, rule, reused, groups: groupList(store) })
-          }
-
-          if (method === 'etf.roster') {
-            return send({ ok: true, roster: ETF_ROSTER })
-          }
-
-          // payload { symbol } → flow（单只 ETF 资金流）
-          if (method === 'etf.flow') {
-            const symbol = String(p.symbol ?? '').trim()
-            if (!symbol) throw new RpcError('缺少 symbol')
-            let flow
-            try {
-              flow = await etfFlowProvider.flow(symbol)
-            } catch (error) {
-              throw new RpcError(`拉取 ETF 资金流失败：${error?.message || String(error)}`, 502)
-            }
-            return send({ ok: true, symbol, flow })
-          }
-
-          // payload {} → { heat: [{ symbol, name, sector, todayMainNet, pct, mentions }] }，并发 6
-          if (method === 'etf.heat') {
-            const heat = await etfHeatCached()
-            return send({ ok: true, heat, at: Date.now() })
-          }
-
-          if (method === 'recorder.status') {
-            return send({ ok: true, status: recorder.status() })
-          }
-
-          return send({ ok: false, error: `unknown method: ${method}` }, 404)
+          const result = await handler(body?.payload ?? {})
+          return result instanceof Response ? result : jsonResponse({ ok: true, ...result })
         } catch (error) {
           const status = error instanceof RpcError ? error.status : 500
           if (status === 500) logger.warn?.(`[market-alert] ${method} failed: ${error?.message ?? error}`)
-          return send({ ok: false, error: error?.message || String(error) }, status)
+          return jsonResponse({ ok: false, error: error?.message || String(error) }, status)
         }
       },
     })

@@ -1,5 +1,8 @@
 # dsh-market-alert 契约设计
 
+> 状态：核心 Schema 与通道定义仍然有效，但实现已超出本文档范围（因子库、事件驱动、
+> 录制器、回测等见 README 与源码）。新增接口时同步更新本文件；以代码为准。
+
 页面层（client.js）、引擎层（lib/engine.js）与数据层（lib/datasource.js）之间只通过本文件的
 Schema 与接口通信。`lib/shared.js` 中的纯函数（指标、穿越判定、规则评估）被 Host 与单元测试共用。
 

@@ -6,6 +6,13 @@
  * 自选快照由 Host 定期广播或手动刷新获取。
  * 「事件」页（tab key 'feed'，'events' 已被告警记录占用）：板块热度 / 事件流 / 布防，
  * 数据来自 feed.latest / etf.heat / etf.flow / feed.arm，接口未就绪时优雅降级。
+ *
+ * 文件导航（DSH client 只加载单文件，无法物理拆分，按注释锚点定位）：
+ *   §1 主题常量与条件目录（T / KIND_GROUPS / KIND_LABEL / NO_PERIOD_KINDS）
+ *   §2 工具函数与 RPC 封装（call / 格式化 / 规则文案）
+ *   §3 面板根组件 App：全局状态 + 告警 SSE + 顶部导航
+ *   §4 各标签页组件（自选 / 因子矩阵 / K 线 / 因子库 / 告警规则 / 事件流 / 告警记录）
+ *   §5 错误边界与挂载（面板图标 / 侧栏入口）
  */
 window.__ModuleLoader__.load({
   id: 'dsh-market-alert',
@@ -37,7 +44,11 @@ window.__ModuleLoader__.load({
         try { document.getElementById('market-alert-err-banner')?.remove() } catch { }
       }
       window.addEventListener('error', (ev) => {
-        if (ev?.filename && !/client\.js|market-alert/i.test(String(ev.filename))) return
+        // 只认领自己：脚本 URL 含 dsh-market-alert（link 安装路径），或错误堆栈含本插件标识。
+        // 不再裸匹配 client.js —— 否则其他插件（如 @local/engramory）的语法错误会被误报到本横幅。
+        const stack = String(ev?.error?.stack ?? '')
+        const ours = (ev?.filename && /dsh-market-alert/i.test(String(ev.filename))) || /dsh-market-alert/i.test(stack)
+        if (!ours) return
         showErr('js-error', `${ev?.message ?? 'unknown'} @ ${String(ev?.filename ?? '?').split('/').pop()}:${ev?.lineno ?? '?'}`)
       })
       window.addEventListener('unhandledrejection', (ev) => {
@@ -78,6 +89,7 @@ window.__ModuleLoader__.load({
     const KIND_LABEL = Object.fromEntries(KIND_GROUPS.flatMap(([, items]) => items))
     // 不需要周期的：纯报价类条件 + 换手率 / 量比（A 股快照数据，非 K 线指标）；其余都要 K 线周期
     const NO_PERIOD_KINDS = new Set(['price_above', 'price_below', 'pct_above', 'pct_below', 'turnover_above', 'volume_ratio_above'])
+    // §1 END —— 以下进入 §2 工具函数与 RPC 封装
     // 价格上穿/下穿 MA 的阈值就是 MA 的 N
     const MA_THRESHOLD_KINDS = new Set(['price_cross_ma_up', 'price_cross_ma_down'])
     const ASX_ONLY_KINDS = new Set(['turnover_above', 'volume_ratio_above']) // 仅 A 股快照有这两项数据
@@ -254,6 +266,7 @@ window.__ModuleLoader__.load({
               err ? h('div', { style: { ...S.muted, color: T.err, marginTop: 4 } }, err) : null))
     }
 
+    // §3 面板根组件：全局状态 + 告警 SSE + 顶部导航，向下分发各标签页
     function App() {
       const [tab, setTab] = React.useState('watch')
       const [data, setData] = React.useState(null)
@@ -579,6 +592,7 @@ window.__ModuleLoader__.load({
         }))
     }
 
+    // §4 标签页组件（自选 / 因子矩阵 / K 线 / 因子库 / 告警规则 / 事件流 / 告警记录）
     function WatchTab(props) {
       const {
         watchlist, quotes, busy, searchKey, setSearchKey, hits, doSearch, addWatch, removeWatch, startAlert, data,
@@ -2446,6 +2460,7 @@ window.__ModuleLoader__.load({
             : null))
     }
 
+    // §4.x 事件流页：板块热度 / 快讯 / 布防
     function FeedTab({ notify }) {
       const [events, setEvents] = React.useState(null) // null = 尚未加载成功
       const [feedErr, setFeedErr] = React.useState(false)
@@ -2549,6 +2564,7 @@ window.__ModuleLoader__.load({
             : null))
     }
 
+    // §4.x 告警记录页
     function EventsTab({ events, busy, ackEvent, clearEvents }) {
       return h('div', { style: S.card },
         h('div', { style: S.spread, marginBottom: 6 },
@@ -2574,6 +2590,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 渲染错误边界：把子树崩溃显示为红字，而不是白屏（宿主 React 无 Component 时降级跳过） */
+    // §5 错误边界与挂载（面板图标 / 侧栏入口）
     const PanelBoundary = typeof React.Component === 'function'
       ? class extends React.Component {
           constructor(props) { super(props); this.state = { err: null } }
